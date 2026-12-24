@@ -1,4 +1,4 @@
-/* TACISS SITREP war room: our SITREPs + live NWS/SPC/Spotter Network storm reports, NWS warnings,
+/* TACISS Situation Awareness page (#/reports): our SITREPs + live NWS/SPC/Spotter Network storm reports, NWS warnings,
    radar, cameras, power and internet outages on one screen. All feeds come through the TACISS server. */
 'use strict';
 
@@ -58,7 +58,7 @@ function nwsModal(r) {
     .map((v) => h('option', { value: v }, v)));
   const close = modal('📤 Report to the National Weather Service', [
     h('p', { class: 'muted' }, 'The NWS and spotter networks have no open API for third-party submissions, so TACISS formats the report for you. ',
-      'Send it by one of the routes below. NWS-accepted reports come back into the war room automatically as Local Storm Reports.'),
+      'Send it by one of the routes below. NWS-accepted reports come back onto this page automatically as Local Storm Reports.'),
     ta,
     h('div', { class: 'btn-row' },
       h('button', { onclick: async () => { try { await navigator.clipboard.writeText(text); toast('Copied'); } catch { ta.select(); document.execCommand('copy'); toast('Copied'); } } }, '📋 Copy report'),
@@ -128,13 +128,13 @@ VIEWS.reports = async (root) => {
     S.schema.entities.reports.fields.find((f) => f.name === 'kind').choices.map((c) => h('option', { value: c }, nice(c))));
   const q = h('input', { type: 'search', placeholder: 'Search reports…', 'data-keep': 'rep-q', oninput: () => draw() });
   const tab = store('taciss-feed-tab') || 'all';
-  root.append(h('div', { class: 'toolbar' }, h('h2', {}, 'SITREP War Room'), q, kind,
+  root.append(h('div', { class: 'toolbar' }, h('h2', {}, 'Situation Awareness'), q, kind,
     S.me && canDo('reports', 'create') ? h('button', { class: 'primary', onclick: () => editRecord('reports', null, { kind: 'storm_report' }) }, '+ New Report') : null,
-    h('button', { title: 'Full-screen war-room display', onclick: () => {
+    h('button', { title: 'Full-screen wall display', onclick: () => {
       document.body.classList.toggle('warroom-mode');
       if (document.body.classList.contains('warroom-mode')) document.documentElement.requestFullscreen?.().catch(() => {});
       else if (document.fullscreenElement) document.exitFullscreen();
-    } }, '⛶ War-room mode')));
+    } }, '⛶ Full-screen mode')));
 
   /* KPI strip */
   root.append(h('div', { class: 'stats wr-kpis' },
@@ -279,7 +279,7 @@ VIEWS.reports = async (root) => {
   S.timers.push(setInterval(() => radar.setParams({ _t: Date.now() }), 120000));
   L.control.layers(null, { ...layers, 'NEXRAD radar': radar }, { collapsed: true }).addTo(map);
 
-  // keep feeds fresh while the war room is open
+  // keep feeds fresh while this page is open
   S.timers.push(setInterval(() => { if (live) { delete S.feeds.power; delete S.feeds.internet; delete S.feeds.cameras; render(); } }, 5 * 60000));
   S.timers.push(setInterval(() => {
     document.querySelectorAll('.cam-wall img').forEach((img) => { img.src = img.src.replace(/\?t=\d+/, '?t=' + Date.now()); });

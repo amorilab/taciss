@@ -289,7 +289,7 @@ ul.plain { list-style: none; margin: 0; padding: 0; display: flex; flex-directio
 .card.serving h4 { margin: 10px 0 4px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
 .card.serving .card-body > h4:first-child { margin-top: 0; }
 
-/* SITREP war room */
+/* Situation Awareness */
 .wr-kpis .stat .sub { font-size: 11px; margin-top: 2px; }
 .stat.click { cursor: pointer; }
 .wr-main { display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: 16px; margin-bottom: 16px; }
@@ -424,3 +424,26 @@ td.center { text-align: center; }
 .wx-now-glyph { font-size: 15px; }
 .wx-now-text { color: var(--muted); }
 @media (max-width: 900px) { .wx-now-text { display: none; } }
+
+/* program status drop-down (looks like a badge) */
+.status-pick { width: auto; padding: 1px 6px; font-size: 12px; font-weight: 700; border-radius: 999px; border-color: currentColor;
+  text-transform: uppercase; letter-spacing: .04em; cursor: pointer; vertical-align: middle; }
+.status-pick option { color: var(--text); background: var(--panel); }
+
+/* admin: section menu on the left, one section at a time */
+.nav-count { display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--bad); color: #fff;
+  font-size: 12px; line-height: 18px; text-align: center; }
+.admin { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 16px; align-items: start; }
+.admin > .grid { min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.admin-menu { display: flex; flex-direction: column; gap: 2px; padding: 8px; }
+.admin-menu a { padding: 8px 12px; border-radius: 8px; text-decoration: none; color: var(--muted); font-weight: 600; font-size: 14px; white-space: nowrap; }
+.admin-menu a:hover { color: var(--text); background: var(--panel-2); }
+.admin-menu a.active { color: var(--accent-ink); background: var(--accent); }
+.admin-intro { margin: 0; padding: 12px 14px 0; font-size: 14px; }
+.admin label .hint { font-weight: 400; }
+.request { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+.request:last-child { border-bottom: 0; }
+.request > div:first-child { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+.request .note { white-space: pre-wrap; margin-top: 4px; }
+@media (max-width: 800px) { .admin { grid-template-columns: minmax(0, 1fr); } .admin-menu { flex-direction: row; overflow-x: auto; } }
+.login-alt { margin: 14px 0 0; font-size: 14px; }

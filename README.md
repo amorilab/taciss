@@ -30,8 +30,8 @@ Updating a running server: `sudo taciss update`. See [Updates and releases](#upd
 ## Features
 
 - **Dashboard**: SEOC activation level bar (Normal / Monitoring / Partial / Full), local and Zulu clocks, open incidents, recent reports, program map and status counts
-- **Incidents**: type, priority, status, IC/net control, frequency and location. Each incident has its own **ICS-214-style activity log** (printable), linked reports, assigned resources and a chat channel. Incidents can be **open** to everyone or **🔒 restricted** to their assigned programs and served agencies.
-- **SITREP War Room**: your SITREPs, storm, damage, net and shelter reports (viewers can submit them too, which suits spotters in the field), alongside live NWS/SPC/Spotter Network storm reports, NWS warnings, radar, a camera wall, and power and internet outages. Storm and damage reports can be handed off to the NWS. See [SITREP War Room](#sitrep-war-room).
+- **Incidents**: type, priority, status, IC/net control, frequency and location. Each incident has its own **ICS-214-style activity log** (printable), linked reports, assigned resources and a chat channel. Closed incidents leave the list; pick **Past (closed)** in its status filter to see them. Incidents can be **open** to everyone or **🔒 restricted** to their assigned programs and served agencies.
+- **Situation Awareness**: your SITREPs, storm, damage, net and shelter reports (viewers can submit them too, which suits spotters in the field), alongside live NWS/SPC/Spotter Network storm reports, NWS warnings, radar, a camera wall, and power and internet outages. Storm and damage reports can be handed off to the NWS. See [Situation Awareness](#situation-awareness).
 - **Programs**: ARES/RACES/Skywarn/CERT groups with coordinator, callsign, frequencies/tones, counties and status
 - **Agencies**: served agencies with contact info
 - **Resources**: people, teams, go-kits, repeaters, shelters and generators, with available/assigned/out-of-service status and incident assignment
@@ -39,6 +39,7 @@ Updating a running server: `sudo taciss update`. See [Updates and releases](#upd
 - **Map**: incidents, reports from the last 24h, programs and agencies. A NEXRAD radar overlay is available when online.
 - **TACISS Mesh**: pair TACISS nodes (Raspberry Pi kits, EOC servers) over LAN, AREDN, Tailscale/WireGuard or the internet; they share incidents, logs, reports and chat store-and-forward style and keep working offline. See [Mesh](#-mesh-linking-taciss-nodes-raspberry-pi-kits-eocs).
 - **Accounts and roles**: `viewer` (read, chat, submit reports), `operator` (open incidents, log, check in stations, add resources, SEOC level), `admin` = server admin (users, settings, programs, agencies, audit log, JSON export), plus **program admins** per program. People can change only what they submitted; see [Who can change what](#who-can-change-what).
+- **Account requests**: people can ask for an account from the sign-in page. Nobody can sign in until a server admin approves them in **Admin → Users**, where this can also be turned off.
 - **Security**: PBKDF2 password hashing, login throttling, HttpOnly cookies, CSRF guard, strict CSP and a full audit log
 
 ## Option 1: TACISS installer ISO (easiest)
@@ -209,6 +210,8 @@ A restricted incident hides everything attached to it: its activity log, net che
 
 Everyone can still **add** what their role allows (operators open incidents and log check-ins; viewers submit reports). Program admins can add incidents, log entries, check-ins, resources and cameras even if their role is viewer. Putting your program on someone else's incident only tags it for your program: it doesn't let you edit their records. Records you can't change open read-only.
 
+**Program status:** a program admin (or server admin) can change a program's status right from the drop-down next to its name on the dashboard or in the program list.
+
 **Program logos:** a program admin (or server admin) can upload a logo (PNG, JPEG, GIF or WebP, up to 1.5 MB) from the program's window. It shows in the program list, on the dashboard banner for its members, and on the dashboard. Logos are stored on each server; a node that syncs the program over TACISS Mesh shows it once the logo is uploaded there too.
 
 Make someone a program admin in **Admin → Users** (tick **★ Program admin for**), or have an existing program admin do it from the program's **✎ Edit members** button. Records synced from another TACISS node belong to that node's users, so a same-named account here doesn't own them.
@@ -240,9 +243,9 @@ The tab includes:
 - `wx_offices`: the offices to offer for radar and products
 - `wx_contact`: a contact email. NWS asks API users to identify themselves, so please set this.
 
-## SITREP War Room
+## Situation Awareness
 
-The **SITREP War Room** tab puts the whole picture on one screen. **⛶ War-room mode** turns it into a full-screen wall display. Like the weather data, every feed is fetched by the TACISS server and passed on to browsers, so LAN users don't need their own internet. When a source can't be reached, the last saved copy stays on screen with a warning. Live feeds are shown to signed-in users only.
+The **Situation Awareness** tab puts the whole picture on one screen. **⛶ Full-screen mode** turns it into a full-screen wall display. Like the weather data, every feed is fetched by the TACISS server and passed on to browsers, so LAN users don't need their own internet. When a source can't be reached, the last saved copy stays on screen with a warning. Live feeds are shown to signed-in users only.
 
 | Panel | Source | Key needed? |
 |---|---|---|
@@ -253,13 +256,13 @@ The **SITREP War Room** tab puts the whole picture on one screen. **⛶ War-room
 | Weather cameras | Any camera you add in **Manage cameras** (snapshot image URL), plus Windy.com webcams | Windy: free key from api.windy.com |
 | TDOT SmartWay traffic cameras | TDOT open-data API | Yes: request one from TDOT Traffic Operations |
 
-Put API keys in **Admin → Site settings**. They are never sent back to browsers or written to the audit log.
+Put API keys in **Admin → Situation Awareness**. They are never sent back to browsers or written to the audit log.
 
 **Privacy:** the Spotter Network *positions* feed includes spotters' phone numbers and e-mail addresses, so TACISS never uses it. Contact details found in report text are removed.
 
 **Reporting to the NWS:** storm and damage reports have Hazard, Magnitude and "When it happened" fields. **📤 Report to NWS** formats a standard spotter report that you can copy, e-mail to your office (`nws_report_email`), or send through mPING or your office's reporting page (`nws_report_links`). Then **Mark as reported** records how and by whom.
 
-There's no open API for third parties to post reports to the NWS or Spotter Network. mPING accepts reports only with a token that OU grants, and Spotter Network uses each spotter's private application ID, so TACISS hands the report off instead of posting it silently. Reports the NWS accepts come back into the war room as Local Storm Reports.
+There's no open API for third parties to post reports to the NWS or Spotter Network. mPING accepts reports only with a token that OU grants, and Spotter Network uses each spotter's private application ID, so TACISS hands the report off instead of posting it silently. Reports the NWS accepts come back onto this page as Local Storm Reports.
 
 Other settings: `lsr_hours` (how far back storm reports go), `feeds_bbox` (the area for Spotter Network reports) and `outage_links`. The storm-report and outage feeds cover the states in `wx_states`.
 
@@ -318,7 +321,7 @@ A full scan runs every 2 minutes, or click **⌕ Look now**. To keep a node from
 The **APRS** tab shows live APRS traffic around your map center, gives you aprs.fi lookups, and lets each user send to APRS under their own callsign.
 
 - **Live map and station list.** TACISS keeps one read-only connection to the APRS-IS network (the internet side of APRS) for everything within **APRS area radius** km of the map center (default 150). You see positions, mobiles with speed and heading, weather stations, objects, status text and messages. It updates live. Click any station for details and an aprs.fi link.
-- **aprs.fi lookups.** Look up any callsign's last position or weather, anywhere in the world. An admin adds a free aprs.fi API key in **Admin → Settings** (aprs.fi → Account → API key).
+- **aprs.fi lookups.** Look up any callsign's last position or weather, anywhere in the world. An admin adds a free aprs.fi API key in **Admin → APRS** (aprs.fi → Account → API key).
 - **Sending.** Users can send **their position**, an **object** (a shelter, staging area or hazard, with its own name; objects can be filled from an open incident and later removed), or an **APRS message** to another station. Whatever you send goes into APRS-IS and shows on aprs.fi within seconds. aprs.fi itself has no way to accept data; every APRS app sends through APRS-IS.
 
 To send, a user needs:

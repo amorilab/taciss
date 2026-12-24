@@ -273,6 +273,7 @@ SETTINGS_DEFAULTS = {
     "org_name": "Tactical Amateur Communication Information Sharing System",
     "seoc_level": "normal",  # normal | monitoring | partial | full
     "banner": "",
+    "signup_enabled": "1",  # sign-in page offers "Request an account"; an admin must approve each one
     "map_lat": "35.86", "map_lon": "-86.35", "map_zoom": "7",
     "tile_url": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
     "tile_attribution": "&copy; OpenStreetMap contributors",
@@ -281,7 +282,7 @@ SETTINGS_DEFAULTS = {
     "wx_states": "TN",              # comma list of state codes to pull alerts/counties for
     "wx_offices": "MRX,OHX,MEG",    # NWS forecast offices shown as radar/product choices
     "wx_contact": "",               # email/URL sent in the User-Agent, as NWS asks API users to do
-    # SITREP war room live feeds (server needs internet; LAN clients get everything through TACISS)
+    # Situation Awareness live feeds (server needs internet; LAN clients get everything through TACISS)
     "feeds_enabled": "1",
     "feeds_bbox": "34.9,-90.4,36.7,-81.6",  # S,W,N,E box for Spotter Network reports (default: Tennessee)
     "lsr_hours": "24",
@@ -453,6 +454,12 @@ def init_db():
                     con.execute(f"CREATE INDEX IF NOT EXISTS idx_{name}_{f['name']} ON {name}({f['name']})")
         if "prefs" not in {r["name"] for r in con.execute("PRAGMA table_info(users)")}:
             con.execute("ALTER TABLE users ADD COLUMN prefs TEXT")
+        # self sign-ups: pending = 1 (with active = 0) until an admin approves them
+        user_cols = {r["name"] for r in con.execute("PRAGMA table_info(users)")}
+        if "pending" not in user_cols:
+            con.execute("ALTER TABLE users ADD COLUMN pending INTEGER NOT NULL DEFAULT 0")
+        if "signup_note" not in user_cols:
+            con.execute("ALTER TABLE users ADD COLUMN signup_note TEXT")
         # which programs / served agencies each user belongs to (drives restricted-incident access)
         con.execute("""CREATE TABLE IF NOT EXISTS memberships (
             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -531,6 +538,8 @@ class LoginLimiter:
 
 
 LIMITER = LoginLimiter()
+SIGNUP_LIMITER = LoginLimiter(limit=20, window=3600)  # account requests per IP (an EOC may share one address)
+MAX_PENDING_SIGNUPS = 200
 
 
 # --------------------------------------------------------------------------
@@ -3894,6 +3903,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_login()
         if head == "setup" and method == "POST":
             return self.api_setup()
+        if head == "signup" and method == "POST":
+            return self.api_signup()
         if head == "logout" and method == "POST":
             return self.api_logout()
         if head == "me":
@@ -3917,7 +3928,8 @@ class Handler(BaseHTTPRequestHandler):
                     f"FROM programs WHERE id IN ({','.join('?' * len(ids))}) ORDER BY name", ids)] if ids else []
             return self.send_json({"user": user, "needs_setup": needs_setup,
                                    "public_read": CONFIG["public_read"], "version": VERSION,
-                                   "update": UPDATES.notice() if u and u["role"] == "admin" else None})
+                                   "update": UPDATES.notice() if u and u["role"] == "admin" else None,
+                                   "pending_users": self.pending_count() if u and u["role"] == "admin" else 0})
         if head == "weather":
             return self.api_weather(method, parts[1:], qs)
         if head == "aprs":
@@ -3961,6 +3973,13 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return {k: u[k] for k in ("id", "username", "display_name", "callsign", "role", "active",
                                   "created_at", "last_login")}
+
+    def pending_count(self):
+        return self.con.execute("SELECT COUNT(*) FROM users WHERE pending = 1").fetchone()[0]
+
+    def admin_user_out(self, u):
+        """user_out plus the sign-up request details, for the admin's user list."""
+        return dict(self.user_out(u), pending=bool(u["pending"]), signup_note=u["signup_note"] or "")
 
     def user_out(self, u):
         """public_user plus the programs / served agencies the user belongs to."""
@@ -4063,15 +4082,57 @@ class Handler(BaseHTTPRequestHandler):
         body = self.read_json()
         username = str(body.get("username", "")).strip()
         password = str(body.get("password", ""))
-        row = self.con.execute("SELECT * FROM users WHERE username = ? AND active = 1", (username,)).fetchone()
+        row = self.con.execute("SELECT * FROM users WHERE username = ? AND (active = 1 OR pending = 1)",
+                               (username,)).fetchone()
         ok = verify_password(password, row["password_hash"] if row else DUMMY_HASH) and row is not None
         if not ok:
             LIMITER.fail(ip)
             self.audit("login_failed", detail=username)
             self.con.commit()
             raise ApiError(401, "Invalid username or password.")
+        if row["pending"]:  # only said to someone who knows the password
+            raise ApiError(403, "Your account is waiting for an admin to approve it. Try again later.")
         LIMITER.clear(ip)
         self.start_session(row, "login")
+
+    def api_signup(self):
+        """Request an account from the sign-in page. It can't sign in until an admin approves it."""
+        if self.con.execute("SELECT value FROM settings WHERE key = 'signup_enabled'").fetchone()[0] != "1":
+            raise ApiError(403, "Sign-up is turned off on this server. Ask an admin for an account.")
+        ip = self.client_ip()
+        if SIGNUP_LIMITER.blocked(ip):
+            raise ApiError(429, "Too many account requests from this address. Try again in an hour.")
+        body = self.read_json()
+        username = str(body.get("username", "")).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.\-]{2,40}", username):
+            raise ApiError(400, "Username must be 2-40 letters, numbers, dot, dash or underscore.")
+        name = str(body.get("display_name") or "").strip()[:100]
+        if not name:
+            raise ApiError(400, "Enter your name so the admin knows who you are.")
+        check_password_policy(body.get("password"))
+        SIGNUP_LIMITER.fail(ip)
+        if not self.con.execute("SELECT 1 FROM users").fetchone():
+            raise ApiError(409, "This server hasn't been set up yet.")
+        if self.pending_count() >= MAX_PENDING_SIGNUPS:
+            raise ApiError(429, "Too many requests are waiting for approval. Contact an admin.")
+        # Records belong to a username, so a name left on a deleted user's records can't be claimed here
+        # (an admin can still create it).
+        used = any(self.con.execute(f"SELECT 1 FROM {e} WHERE created_by = ? COLLATE NOCASE LIMIT 1", (username,)).fetchone()
+                   for e in ENTITIES)
+        try:
+            if used:
+                raise sqlite3.IntegrityError
+            cur = self.con.execute(
+                "INSERT INTO users(username, display_name, callsign, role, password_hash, created_at, active, pending, signup_note) "
+                "VALUES (?,?,?,'viewer',?,?,0,1,?)",
+                (username, name, str(body.get("callsign") or "").strip().upper()[:20], hash_password(body["password"]),
+                 now_iso(), str(body.get("note") or "").strip()[:500]))
+        except sqlite3.IntegrityError:
+            raise ApiError(409, "That username isn't available. Choose another one.")
+        self.audit("signup_request", "users", cur.lastrowid, username)
+        self.con.commit()
+        BUS.publish({"entity": "signup", "action": "create", "public": False, "admin": True})
+        self.send_json({"ok": True, "pending": True}, 201)
 
     def start_session(self, row, action):
         token = secrets.token_urlsafe(32)
@@ -4810,7 +4871,7 @@ class Handler(BaseHTTPRequestHandler):
                 v = ",".join(c for c in re.split(r"[\s,]+", v.upper()) if c)
                 if v and not re.fullmatch(r"[A-Z0-9-]{2,10}(,[A-Z0-9-]{2,10})*", v):
                     raise ApiError(400, "meshcore_regions must be area codes like BNA,TYS,CHA.")
-            if k in ("feeds_enabled", "mesh_enabled", "mesh_discoverable", "aprs_enabled", "aprs_tx_enabled",
+            if k in ("signup_enabled", "feeds_enabled", "mesh_enabled", "mesh_discoverable", "aprs_enabled", "aprs_tx_enabled",
                      "meshcore_enabled") and v not in ("0", "1"):
                 raise ApiError(400, f"{k} must be 0 or 1.")
             if k == "seoc_level" and v not in SEOC_LEVELS:
@@ -4853,7 +4914,7 @@ class Handler(BaseHTTPRequestHandler):
         me = self.require("admin")
         if method == "GET" and not rest:
             rows = self.con.execute("SELECT * FROM users ORDER BY username").fetchall()
-            return self.send_json([self.user_out(dict(r)) for r in rows])
+            return self.send_json([self.admin_user_out(dict(r)) for r in rows])
         if method == "POST" and not rest:
             body = self.read_json()
             username = str(body.get("username", "")).strip()
@@ -4891,6 +4952,10 @@ class Handler(BaseHTTPRequestHandler):
             if method == "PUT":
                 body = self.read_json()
                 sets, args = [], []
+                approving = bool(row["pending"] and body.get("active"))
+                if approving:
+                    sets.append("pending = ?")
+                    args.append(0)
                 for k in ("display_name", "callsign"):
                     if k in body:
                         v = str(body[k] or "")[:100]
@@ -4922,18 +4987,24 @@ class Handler(BaseHTTPRequestHandler):
                         self.con.execute(f"UPDATE users SET {', '.join(sets)} WHERE id = ?", (*args, uid))
                     if "active" in body and not body["active"] or body.get("password"):
                         self.con.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
-                    self.audit("update", "users", uid, ", ".join([s.split(" ")[0] for s in sets] + member_changes))
+                    self.audit("approve" if approving else "update", "users", uid,
+                               (row["username"] + ": " if approving else "") +
+                               ", ".join([s.split(" ")[0] for s in sets] + member_changes))
                     self.con.commit()
+                    if approving:
+                        BUS.publish({"entity": "signup", "action": "update", "public": False, "admin": True})
                     if member_changes:
                         BUS.publish({"entity": "members", "action": "update", "public": False})
                 row = self.con.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
-                return self.send_json(self.user_out(dict(row)))
+                return self.send_json(self.admin_user_out(dict(row)))
             if method == "DELETE":
                 if uid == me["id"]:
                     raise ApiError(400, "You cannot delete yourself.")
                 self.con.execute("DELETE FROM users WHERE id = ?", (uid,))
-                self.audit("delete", "users", uid, row["username"])
+                self.audit("reject" if row["pending"] else "delete", "users", uid, row["username"])
                 self.con.commit()
+                if row["pending"]:
+                    BUS.publish({"entity": "signup", "action": "delete", "public": False, "admin": True})
                 return self.send_json({"ok": True})
         raise ApiError(405, "Method not allowed.")
 
@@ -5317,7 +5388,7 @@ def cmd_reset_password(args):
     except ApiError as e:
         sys.exit(e.message)
     con = connect()
-    cur = con.execute("UPDATE users SET password_hash = ?, active = 1 WHERE username = ?", (hash_password(pw), args.username))
+    cur = con.execute("UPDATE users SET password_hash = ?, active = 1, pending = 0 WHERE username = ?", (hash_password(pw), args.username))
     con.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE username = ?)", (args.username,))
     con.commit()
     con.close()

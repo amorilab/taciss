@@ -165,7 +165,7 @@ function renderChrome() {
   const items = [
     ['dashboard', 'Dashboard', true],
     ['incidents', 'Incidents', canRead('incidents')],
-    ['reports', 'SITREP War Room', canRead('reports')],
+    ['reports', 'Situation Awareness', canRead('reports')],
     ['map', 'Map', canRead('incidents')],
     ['weather', 'Weather', !!S.me || S.publicRead],
     ['programs', 'Programs', canRead('programs')],
@@ -175,7 +175,7 @@ function renderChrome() {
     ['aprs', 'APRS', !!S.me],
     ['meshcore', 'MeshCore', !!S.me],
     ['mesh', 'TACISS Mesh', can('admin')],
-    ['admin', 'Admin', can('admin')],
+    ['admin', S.pendingUsers ? ['Admin ', h('span', { class: 'nav-count', title: 'Account requests waiting for approval' }, S.pendingUsers)] : 'Admin', can('admin')],
   ];
   const cur = route().view;
   nav.replaceChildren(...items.filter((i) => i[2]).map(([k, label]) =>
@@ -324,6 +324,21 @@ function programLogo(p, size, cls) {
     onerror: (e) => e.target.remove() }) : null;
 }
 
+// A program's status: a drop-down for those who may change it (its program admins, server admins), else a badge.
+function programStatus(p) {
+  if (!p.can_edit) return badge(p.status);
+  const f = S.schema.entities.programs.fields.find((x) => x.name === 'status');
+  return h('select', { class: 'status-pick c-' + (TONE[p.status] || 'off'), value: p.status || '', title: 'Change status', 'aria-label': 'Status of ' + p.name,
+    onclick: (e) => e.stopPropagation(), onkeydown: (e) => e.stopPropagation(),
+    onchange: async (e) => {
+      const status = e.target.value;
+      try { await api('PUT', 'programs/' + p.id, { status }); toast(`${p.name}: ${nice(status)}`); }
+      catch (ex) { toast(ex.message, true); }
+      delete S.cache.programs;
+      render();
+    } }, f.choices.map((c) => h('option', { value: c }, nice(c))));
+}
+
 function logoPanel(rec) {
   const box = h('div', { class: 'members' }, h('h4', {}, 'Program logo'));
   const preview = h('div', { class: 'logo-preview' }, programLogo(rec, 72) || h('span', { class: 'muted' }, 'No logo yet.'));
@@ -358,7 +373,7 @@ function logoPanel(rec) {
 }
 async function refreshMe() {
   const me = await api('GET', 'me').catch(() => null);
-  if (me && me.user) { S.me = me.user; renderChrome(); }
+  if (me && me.user) { S.me = me.user; S.pendingUsers = me.pending_users; renderChrome(); }
 }
 
 /* Program / served-agency members (users), plus for an agency what is serving it. */
@@ -518,7 +533,7 @@ VIEWS.login = async (root) => {
       h('div', { class: 'muted' }, S.settings.org_name || '')),
     h('div', { class: 'card login' },
       h('h2', {}, 'Sign in'),
-      h('form', { onsubmit: async (e) => {
+      h('form', { oninput: () => { S.formDirty = true; }, onsubmit: async (e) => {
         e.preventDefault();
         err.textContent = '';
         btn.disabled = true;
@@ -526,7 +541,7 @@ VIEWS.login = async (root) => {
           const r = await api('POST', 'login', { username: u.value, password: p.value });
           S.me = r.user; S.cache = {}; loadNodes();
           const me = await api('GET', 'me').catch(() => null);
-          if (me && me.user) { S.me = me.user; S.update = me.update; } // includes saved weather prefs
+          if (me && me.user) { S.me = me.user; S.update = me.update; S.pendingUsers = me.pending_users; } // includes saved weather prefs
           connectStream();
           refreshWx(false);
           // Go to the page they asked for (or the dashboard). Setting the hash to the value it
@@ -535,8 +550,39 @@ VIEWS.login = async (root) => {
           if (location.hash !== target) location.hash = target;
           else render();
         } catch (ex) { err.textContent = ex.message; btn.disabled = false; }
-      } }, h('label', {}, 'Username', u), h('label', {}, 'Password', p), btn, err)),
+      } }, h('label', {}, 'Username', u), h('label', {}, 'Password', p), btn, err),
+      S.settings.signup_enabled === '1' ? h('p', { class: 'muted login-alt' }, 'No account? ', h('a', { href: '#/signup' }, 'Request one')) : null),
     h('footer', { class: 'login-footer' }, '© 2026 AmoriLabs - W3FDE')));
+};
+
+VIEWS.signup = async (root) => {
+  const err = h('div', { class: 'err' });
+  const btn = h('button', { class: 'primary' }, 'Request account');
+  const card = h('div', { class: 'card login' });
+  const f = h('form', { oninput: () => { S.formDirty = true; }, onsubmit: async (e) => {
+    e.preventDefault();
+    err.textContent = '';
+    const v = (k) => f.elements[k].value;
+    if (v('password') !== v('password2')) { err.textContent = 'Passwords do not match.'; return; }
+    btn.disabled = true;
+    try {
+      await api('POST', 'signup', { username: v('username'), display_name: v('display_name'), callsign: v('callsign'),
+        note: v('note'), password: v('password') });
+      card.replaceChildren(h('h2', {}, 'Request sent'),
+        h('p', {}, 'An admin has to approve your account before you can sign in. Once they have, sign in as ', h('b', {}, v('username').trim()), ' with the password you chose.'),
+        h('a', { class: 'btn primary', href: '#/login' }, 'Back to sign in'));
+    } catch (ex) { err.textContent = ex.message; btn.disabled = false; }
+  } },
+  h('label', {}, 'Your name', h('input', { name: 'display_name', required: true, maxlength: 100, autocomplete: 'name' })),
+  h('label', {}, 'Callsign (optional)', h('input', { name: 'callsign', maxlength: 20 })),
+  h('label', {}, 'Program or agency, and anything the admin should know', h('textarea', { name: 'note', maxlength: 500, rows: 3 })),
+  h('label', {}, 'Username', h('input', { name: 'username', required: true, maxlength: 40, autocomplete: 'username' })),
+  h('label', {}, 'Password (10+ characters)', h('input', { name: 'password', type: 'password', required: true, minlength: 10, autocomplete: 'new-password' })),
+  h('label', {}, 'Repeat password', h('input', { name: 'password2', type: 'password', required: true, autocomplete: 'new-password' })),
+  btn, err);
+  card.append(h('h2', {}, 'Request an account'), h('p', { class: 'muted' }, 'An admin reviews every request before the account works.'), f,
+    h('p', { class: 'muted login-alt' }, 'Already have an account? ', h('a', { href: '#/login' }, 'Sign in')));
+  root.append(h('div', { class: 'login-page' }, card));
 };
 
 VIEWS.setup = async (root) => {
@@ -582,7 +628,7 @@ VIEWS.dashboard = async (root) => {
     h('div', { class: 'ph-item', title: 'Open program details', onclick: () => editRecord('programs', p) },
       h('div', { class: 'ph-kicker' }, (p.kind || 'Program') + (mine.length > 1 ? ' · One of your programs' : ' · Your program') +
         ((S.me.program_admin || []).includes(p.id) ? ' · ★ You are a program admin' : '')),
-      h('div', { class: 'ph-name' }, programLogo(p, 44, 'ph-logo'), p.name, ' ', badge(p.status)),
+      h('div', { class: 'ph-name' }, programLogo(p, 44, 'ph-logo'), p.name, ' ', programStatus(p)),
       h('div', { class: 'ph-meta' }, [p.counties && 'Counties: ' + p.counties, p.region && 'Region: ' + p.region,
         p.coordinator && `Coordinator: ${p.coordinator} ${p.coordinator_call || ''}`.trim(),
         p.frequencies && 'Frequencies: ' + p.frequencies].filter(Boolean).join('  ·  '))))));
@@ -628,7 +674,7 @@ VIEWS.dashboard = async (root) => {
     : h('div', { class: 'empty' }, 'No recent reports');
   const progList = prog.length ? h('ul', { class: 'items' }, prog.map((p) =>
     h('li', { onclick: () => editRecord('programs', p) },
-      h('div', { class: 't' }, programLogo(p, 20), p.name, ' ', badge(p.status)),
+      h('div', { class: 't' }, programLogo(p, 20), p.name, ' ', programStatus(p)),
       h('div', { class: 's' }, [p.kind, p.counties, p.coordinator && `${p.coordinator} ${p.coordinator_call || ''}`, p.frequencies].filter(Boolean).join(' · ')))))
     : h('div', { class: 'empty' }, 'No programs yet');
 
@@ -655,9 +701,14 @@ function listView(entity, opts = {}) {
     const refs = {};
     for (const f of cols) if (f.type === 'ref' || f.type === 'refs') refs[f.name] = await load(f.ref).catch(() => []);
     const statusField = spec.fields.find((f) => f.name === 'status');
+    const hideClosed = entity === 'incidents';  // closed incidents only show when picked in the status filter
+    const closed = hideClosed ? rows.filter((r) => r.status === 'closed').length : 0;
     const q = h('input', { type: 'search', placeholder: 'Search…', 'data-keep': entity + '-q', oninput: draw });
     const sf = statusField ? h('select', { 'data-keep': entity + '-s', onchange: draw },
-      h('option', { value: '' }, 'All statuses'), statusField.choices.map((c) => h('option', { value: c }, nice(c)))) : null;
+      hideClosed ? [h('option', { value: '' }, 'Open incidents'), h('option', { value: 'all' }, 'All, including closed')]
+        : h('option', { value: '' }, 'All statuses'),
+      statusField.choices.map((c) => h('option', { value: c },
+        hideClosed && c === 'closed' ? `Past (closed): ${closed}` : nice(c)))) : null;
     const body = h('div', { class: 'card' });
     root.append(h('div', { class: 'toolbar' }, h('h2', {}, spec.label), q, sf,
       canDo(entity, 'create') ? h('button', { class: 'primary', onclick: () => editRecord(entity) }, '+ New ' + spec.singular) : null), body);
@@ -669,6 +720,7 @@ function listView(entity, opts = {}) {
       if (f.name === 'visibility') return v === 'restricted' ? badge('restricted') : h('span', { class: 'muted' }, 'open');
       if (f.name === 'title' && entity === 'incidents') return [lockIcon(r), isLocked(r) ? ' ' : '', v];
       if (f.name === 'name' && entity === 'programs') return [programLogo(r, 20), v];
+      if (f.name === 'status' && entity === 'programs') return programStatus(r);
       if (f.name === 'status' || f.name === 'priority' || f.name === 'severity') return badge(v);
       if (f.choices) return nice(v);
       return v ?? '';
@@ -676,13 +728,16 @@ function listView(entity, opts = {}) {
     function draw() {
       const term = q.value.trim().toLowerCase();
       const st = sf ? sf.value : '';
-      const shown = rows.filter((r) => (!st || r.status === st) &&
+      const shown = rows.filter((r) => (st === 'all' || (st ? r.status === st : !hideClosed || r.status !== 'closed')) &&
         (!term || Object.values(r).some((v) => v != null && String(v).toLowerCase().includes(term))));
       body.replaceChildren(shown.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'data' },
         h('thead', {}, h('tr', {}, cols.map((c) => h('th', {}, c.label)), h('th', {}, 'Updated'))),
         h('tbody', {}, shown.map((r) => h('tr', { class: 'click', onclick: () => (opts.open ? opts.open(r) : editRecord(entity, r)) },
           cols.map((c) => h('td', {}, cell(c, r))), h('td', { class: 'muted' }, ago(r.updated_at), ' ', originTag(r)))))))
-        : h('div', { class: 'empty' }, rows.length ? 'Nothing matches.' : `No ${spec.label.toLowerCase()} yet.`));
+        : h('div', { class: 'empty' }, hideClosed && closed && !st
+          ? [term ? 'No open incidents match. ' : 'No open incidents. ',
+            h('button', { class: 'small', onclick: () => { sf.value = 'closed'; draw(); } }, 'Show past incidents')]
+          : rows.length ? 'Nothing matches.' : `No ${spec.label.toLowerCase()} yet.`));
     }
     draw();
   };
@@ -892,7 +947,7 @@ function netCard(incId, rows, allRows) {
       : h('div', { class: 'empty' }, editable ? 'No stations checked in yet. Enter a callsign above and press Enter.' : 'No stations checked in yet.'));
 }
 
-// VIEWS.reports (SITREP war room) lives in warroom.js
+// VIEWS.reports (Situation Awareness) lives in warroom.js
 
 VIEWS.map = async (root) => {
   const el = h('div', { class: 'map tall' });
@@ -928,96 +983,7 @@ VIEWS.chat = async (root, params) => {
   list.scrollTop = list.scrollHeight;
 };
 
-VIEWS.admin = async (root) => {
-  if (!can('admin')) { root.append(h('div', { class: 'empty' }, 'Admins only.')); return; }
-  const [users, audit, progRows, agRows] = await Promise.all([api('GET', 'users'), api('GET', 'audit?limit=200'),
-    load('programs').catch(() => []), load('agencies').catch(() => [])]);
-  const opts = (rows) => rows.map((r) => ({ id: r.id, label: r.name, sub: r.kind }));
-  const st = S.settings;
-  const keys = [['site_name', 'Site name'], ['org_name', 'Organization / subtitle'], ['map_lat', 'Map center latitude'],
-    ['map_lon', 'Map center longitude'], ['map_zoom', 'Map zoom'], ['tile_url', 'Map tile URL'], ['tile_attribution', 'Tile attribution'],
-    ['wx_states', 'NWS alert states (e.g. TN or TN,KY)'], ['wx_offices', 'NWS offices for radar/products (e.g. MRX,OHX,MEG)'],
-    ['wx_contact', 'Contact email sent to NWS API (recommended)'], ['wx_enabled', 'NWS integration on (1) / off (0)'],
-    ['feeds_enabled', 'War-room live feeds on (1) / off (0)'], ['lsr_hours', 'Storm reports: hours to show (1-168)'],
-    ['feeds_bbox', 'Spotter Network area: south,west,north,east'], ['nws_report_email', 'NWS spotter-report e-mail (your office)'],
-    ['windy_api_key', 'Windy.com webcams API key (free, api.windy.com)'], ['tdot_api_key', 'TDOT SmartWay camera API key (from TDOT)'],
-    ['nws_report_links', 'Report-to-NWS links (one per line: Name|https://…)'], ['outage_links', 'Outage map links (one per line: Name|https://…)'],
-    ['aprs_enabled', 'APRS live feed on (1) / off (0)'], ['aprs_range_km', 'APRS area radius around map center (km)'],
-    ['aprs_server', 'APRS-IS server (host:port)'], ['aprs_tx_enabled', 'Let users send to APRS on (1) / off (0)'],
-    ['aprsfi_api_key', 'aprs.fi API key (free, aprs.fi → Account)'], ['aprs_filter_extra', 'Extra APRS-IS filter (advanced)'],
-    ['meshcore_enabled', 'MeshCore tab on (1) / off (0)'], ['meshcore_bbox', 'MeshCore area: south,west,north,east'],
-    ['meshcore_days', 'MeshCore: hide nodes not heard in N days'], ['meshcore_analyzer_url', 'MeshCore analyzer URL (CoreScope, e.g. https://analyzer.example.org)'],
-    ['meshcore_regions', 'MeshCore observer area codes (e.g. BNA,TYS,CHA,MEM)'], ['meshcore_channels', 'MeshCore: only these public channels (e.g. #weather,#wx,#bna-wx,Public; blank = all)'],
-    ['meshcore_embed_url', 'MeshCore web analyzer shown in the tab (https)'],
-    ['meshcore_map_url', 'MeshCore node map API (advanced)'], ['meshcore_links', 'MeshCore links (one per line: Name|https://…)']];
-  const MULTI = new Set(['nws_report_links', 'outage_links', 'meshcore_links']);
-  const SECRET = new Set(['windy_api_key', 'tdot_api_key', 'aprsfi_api_key']);
-  const sform = h('form', { class: 'grid-form card-body', onsubmit: async (e) => {
-    e.preventDefault();
-    const body = Object.fromEntries(keys.map(([k]) => [k, sform.elements[k].value]));
-    try { S.settings = await api('PUT', 'settings', body); renderChrome(); toast('Settings saved'); }
-    catch (ex) { toast(ex.message, true); }
-  } }, keys.map(([k, l]) => h('label', { class: k.startsWith('tile') || MULTI.has(k) ? 'full' : '' }, l,
-    MULTI.has(k) ? h('textarea', { name: k, value: st[k] || '', rows: 4, class: 'mono small' })
-      : h('input', { name: k, value: st[k] || '', type: SECRET.has(k) ? 'password' : 'text', autocomplete: 'off', placeholder: SECRET.has(k) ? 'not set' : '' }))),
-  h('div', { class: 'full' }, h('button', { class: 'primary' }, 'Save settings')));
-
-  const userForm = (u) => {
-    const f = h('form', { class: 'grid-form' },
-      h('label', {}, 'Username', h('input', { name: 'username', value: u ? u.username : '', disabled: !!u, required: true })),
-      h('label', {}, 'Display name', h('input', { name: 'display_name', value: u ? u.display_name || '' : '' })),
-      h('label', {}, 'Callsign', h('input', { name: 'callsign', value: u ? u.callsign || '' : '' })),
-      h('label', {}, 'Role', h('select', { name: 'role', value: u ? u.role : 'viewer' }, S.schema.roles.map((r) => h('option', { value: r }, r)))),
-      h('label', {}, u ? 'New password (leave blank to keep)' : 'Password (10+ chars)', h('input', { name: 'password', type: 'password', autocomplete: 'new-password' })),
-      u ? h('label', {}, 'Active', h('select', { name: 'active', value: u.active ? '1' : '0' }, h('option', { value: '1' }, 'Active'), h('option', { value: '0' }, 'Disabled'))) : null,
-      h('div', { class: 'field' }, 'Programs', pickList('programs', opts(progRows), u ? u.programs : [], false, 'No programs yet.')),
-      h('div', { class: 'field' }, 'Served agency', pickList('agencies', opts(agRows), u ? u.agencies : [], false, 'No agencies yet.')),
-      h('div', { class: 'field full' }, '★ Program admin for', pickList('program_admin', opts(progRows), u ? u.program_admin : [], false, 'No programs yet.'),
-        h('span', { class: 'hint' }, 'A program admin can edit that program, its incidents and their reports and check-ins, and manage who is in the program. Ticking one here also adds them to the program.')),
-      h('div', { class: 'full hint' }, 'Who can change what: anyone can edit what they submitted; program admins can edit everything in their program; ',
-        'server admins (role “admin”) can edit everything, and are the only ones who create programs and agencies. ',
-        'Program members and agency users can see restricted incidents assigned to their program or serving their agency. Use role “viewer” for agency staff who should only watch.'));
-    const err = h('div', { class: 'err' });
-    const close = modal(u ? 'Edit user' : 'New user', [f, err], [
-      u ? h('button', { class: 'danger left', onclick: async () => {
-        if (!confirm('Delete user ' + u.username + '?')) return;
-        try { await api('DELETE', 'users/' + u.id); close(); render(); } catch (e) { err.textContent = e.message; }
-      } }, 'Delete') : null,
-      h('button', { onclick: () => close() }, 'Cancel'),
-      h('button', { class: 'primary', onclick: async () => {
-        const b = { display_name: f.elements.display_name.value, callsign: f.elements.callsign.value, role: f.elements.role.value,
-          programs: pickValue(f.querySelector('[data-pick=programs]')), agencies: pickValue(f.querySelector('[data-pick=agencies]')),
-          program_admin: pickValue(f.querySelector('[data-pick=program_admin]')) };
-        b.programs = [...new Set([...b.programs, ...b.program_admin])];  // a program admin is also a member
-        if (f.elements.password.value) b.password = f.elements.password.value;
-        try {
-          if (u) { b.active = f.elements.active.value === '1'; await api('PUT', 'users/' + u.id, b); }
-          else { b.username = f.elements.username.value; await api('POST', 'users', b); }
-          close(); toast('User saved'); render();
-        } catch (e) { err.textContent = e.message; }
-      } }, 'Save'),
-    ]);
-  };
-
-  root.append(h('div', { class: 'toolbar' }, h('h2', {}, 'Administration'),
-    h('a', { class: 'btn', href: '/api/export', download: '' }, '⬇ Export all data (JSON)')),
-  h('div', { class: 'grid cols-2' },
-    h('div', { class: 'grid' },
-      h('div', { class: 'card' }, h('h3', {}, 'Site settings'), sform),
-      h('div', { class: 'card' }, h('h3', {}, 'Users', h('button', { class: 'small right', onclick: () => userForm() }, '+ Add user')),
-        h('div', { class: 'table-wrap' }, h('table', { class: 'data' },
-          h('thead', {}, h('tr', {}, ['User', 'Callsign', 'Role', 'Programs / Agency', 'Status', 'Last login'].map((t) => h('th', {}, t)))),
-          h('tbody', {}, users.map((u) => h('tr', { class: 'click', onclick: () => userForm(u) },
-            h('td', {}, u.username, h('div', { class: 'muted' }, u.display_name || '')), h('td', { class: 'mono' }, u.callsign || ''),
-            h('td', {}, u.role),
-            h('td', {}, refNames(progRows, u.programs), u.program_admin && u.program_admin.length ? h('div', { class: 'muted' }, '★ admin of ', refNames(progRows, u.program_admin)) : null, u.agencies && u.agencies.length ? h('div', { class: 'muted' }, '🏛 ', refNames(agRows, u.agencies)) : null),
-            h('td', {}, u.active ? badge('active') : badge('inactive')), h('td', { class: 'muted' }, u.last_login ? ago(u.last_login) : 'never')))))))),
-    h('div', { class: 'card' }, h('h3', {}, 'Audit log (latest 200)'),
-      h('div', { class: 'table-wrap', style: 'max-height:70vh;overflow:auto' }, h('table', { class: 'data' },
-        h('thead', {}, h('tr', {}, ['Time', 'User', 'Action', 'Target', 'Detail'].map((t) => h('th', {}, t)))),
-        h('tbody', {}, audit.map((a) => h('tr', {}, h('td', { class: 'mono' }, fmtTime(a.ts)), h('td', {}, a.username || '—'),
-          h('td', {}, a.action), h('td', {}, a.entity ? `${a.entity}#${a.entity_id ?? ''}` : ''), h('td', { class: 'muted' }, a.detail || '')))))))));
-};
+// VIEWS.admin lives in admin.js
 
 /* ---------- router / render ---------- */
 function route() {
@@ -1035,9 +1001,11 @@ async function render() {
     S.timers.forEach(clearInterval); S.timers = [];
 
     let v = VIEWS[view] ? view : 'dashboard';
-    if (!S.me && !S.publicRead) v = 'login';
+    S.formDirty = false;
+    if (v === 'signup' && S.settings.signup_enabled !== '1') v = 'login';
+    if (!S.me && !S.publicRead && v !== 'signup') v = 'login';
     if (S.needsSetup && !S.me) v = 'setup';
-    if (v === 'login' && S.me) v = 'dashboard';
+    if ((v === 'login' || v === 'signup') && S.me) v = 'dashboard';
     renderChrome();
     const next = h('div');
     if (S.update && S.me && can('admin') && !S.updateHidden) {
@@ -1074,6 +1042,11 @@ async function render() {
 /* ---------- live updates ---------- */
 let es = null;
 let renderTimer = null;
+// Re-render after a live update, unless that would wipe a form being filled in (admin settings, sign-in, sign-up)
+function liveRender(ms = 250) {
+  clearTimeout(renderTimer);
+  renderTimer = setTimeout(() => { if (!S.formDirty) render(); }, ms);
+}
 function connectStream() {
   if (es) es.close();
   const dot = document.getElementById('conn');
@@ -1093,13 +1066,19 @@ function connectStream() {
     if (ev.entity === 'aprs') { if (S.aprsRefresh) S.aprsRefresh(); return; }
     if (ev.entity === 'mesh') {
       if (ev.action === 'pair') loadNodes();
-      if (route().view === 'mesh') { clearTimeout(renderTimer); renderTimer = setTimeout(render, 400); }
+      if (route().view === 'mesh') liveRender(400);
       return;
     }
     if (ev.entity === 'feeds') {
       if (S.feeds) delete S.feeds.storm;
       toast(`🌪 ${ev.new || 'New'} new storm report${ev.new === 1 ? '' : 's'} from NWS / spotters`);
-      if (route().view === 'reports') { clearTimeout(renderTimer); renderTimer = setTimeout(render, 250); }
+      if (route().view === 'reports') liveRender();
+      return;
+    }
+    if (ev.entity === 'signup') {  // admins only: someone asked for an account, or a request was handled
+      await refreshMe();
+      if (ev.action === 'create') toast('👤 New account request. Review it in Admin → Users.');
+      if (route().view === 'admin') liveRender();
       return;
     }
     if (ev.entity === 'members') {
@@ -1107,8 +1086,7 @@ function connectStream() {
       const me = await api('GET', 'me').catch(() => null);
       if (me && me.user) S.me = me.user;
       S.cache = {};
-      clearTimeout(renderTimer);
-      renderTimer = setTimeout(render, 250);
+      liveRender();
       return;
     }
     delete S.cache[ev.entity];
@@ -1122,8 +1100,7 @@ function connectStream() {
       else if (ev.entity === 'reports') toast('📝 New report posted');
       else if (ev.entity === 'messages' && route().view !== 'chat') toast('💬 New chat message');
     }
-    clearTimeout(renderTimer);
-    renderTimer = setTimeout(render, 250);
+    liveRender();
   };
 }
 
@@ -1141,7 +1118,7 @@ async function boot() {
   try {
     const [me, schema, settings] = await Promise.all([api('GET', 'me'), api('GET', 'schema'), api('GET', 'settings')]);
     S.me = me.user; S.publicRead = me.public_read; S.needsSetup = me.needs_setup; S.schema = schema; S.settings = settings;
-    S.update = me.update; S.version = me.version;
+    S.update = me.update; S.version = me.version; S.pendingUsers = me.pending_users;
   } catch (e) {
     document.getElementById('view').replaceChildren(h('div', { class: 'card empty' }, 'Server unreachable: ' + e.message));
     return;
