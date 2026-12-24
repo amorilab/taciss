@@ -85,9 +85,11 @@ function load(entity) {
   }
   return S.cache[entity];
 }
+// "27-004 Flooding on Main St" for incidents, else the record's title or name
+const recLabel = (r) => (r.number ? r.number + ' ' : '') + (r.title || r.name || '#' + r.id);
 function refName(rows, id) {
   const r = (rows || []).find((x) => x.id === id);
-  return r ? (r.title || r.name || '#' + id) : (id ? '#' + id : '');
+  return r ? recLabel(r) : (id ? '#' + id : '');
 }
 const refNames = (rows, ids) => (ids || []).map((i) => refName(rows, i)).join(', ');
 const isLocked = (inc) => inc && inc.visibility === 'restricted';
@@ -217,17 +219,17 @@ function modal(title, content, actions) {
   return close;
 }
 
-function fieldInput(f, value, refs, disabled) {
-  const common = { name: f.name, disabled, required: f.required };
+function fieldInput(f, value, refs, disabled, placeholder) {
+  const common = { name: f.name, disabled, required: f.required, placeholder };
   if (f.type === 'textarea') return h('textarea', { ...common, value: value ?? '' });
   if (f.type === 'refs') {
-    return pickList(f.name, (refs[f.name] || []).map((r) => ({ id: r.id, label: r.title || r.name || '#' + r.id, sub: r.kind })),
+    return pickList(f.name, (refs[f.name] || []).map((r) => ({ id: r.id, label: recLabel(r), sub: r.kind })),
       value, disabled, `No ${f.ref} defined yet.`);
   }
   if (f.type === 'ref') {
     return h('select', { ...common, value: value == null ? '' : String(value) },
       h('option', { value: '' }, '— none —'),
-      (refs[f.name] || []).map((r) => h('option', { value: String(r.id) }, r.title || r.name || '#' + r.id)));
+      (refs[f.name] || []).map((r) => h('option', { value: String(r.id) }, recLabel(r))));
   }
   if (f.choices) {
     return h('select', { ...common, value: value ?? '' },
@@ -236,6 +238,52 @@ function fieldInput(f, value, refs, disabled) {
   }
   if (f.type === 'real') return h('input', { ...common, type: 'number', step: 'any', value: value ?? '' });
   return h('input', { ...common, type: 'text', value: value ?? '', maxlength: 2000 });
+}
+
+/* Forms split into headed sections; entities not listed show their fields in order. */
+const FORM_SECTIONS = {
+  incidents: [
+    ['1. What is happening?', ['title', 'kind', 'priority', 'status', 'description']],
+    ['2. Where?', ['location', 'lat', 'lon']],
+    ['3. Who is running it?', ['commander', 'radio_net']],
+    ['4. Who is involved, and who can see it?', ['programs', 'agencies', 'visibility']],
+  ],
+};
+const PLACEHOLDERS = { incidents: {
+  title: 'Short name, e.g. Flooding on Main St', location: 'Address, area or counties', commander: 'Name and callsign',
+  radio_net: 'e.g. 146.880 (-) 100.0', description: 'What is known so far, hazards, who has been told, what is needed…' } };
+
+/* Small map in a form: click it (or drag the pin) to fill in latitude and longitude. */
+function locationPicker(form, editable, useMyLocation) {
+  const { lat, lon } = form.elements;
+  const el = h('div', { class: 'map pick-map' });
+  delete S.mapState.pick;
+  const m = makeMap(el, 'pick');
+  let pin = null;
+  const show = (center) => {
+    const p = lat.value !== '' && lon.value !== '' ? [+lat.value, +lon.value] : null;
+    if (!p || !p.every(Number.isFinite) || Math.abs(p[0]) > 90) { if (pin) { pin.remove(); pin = null; } return; }
+    if (pin) pin.setLatLng(p);
+    else {
+      pin = L.marker(p, { draggable: editable, icon: L.divIcon({ className: 'pick-pin', html: '📍', iconSize: [28, 28], iconAnchor: [14, 26] }) }).addTo(m);
+      pin.on('dragend', () => set(pin.getLatLng()));
+    }
+    if (center) m.setView(p, Math.max(m.getZoom(), 11));
+  };
+  const set = (p, center) => { lat.value = p.lat.toFixed(5); lon.value = p.lng.toFixed(5); show(center); };
+  if (editable) {
+    m.on('click', (e) => set(e.latlng.wrap()));
+    for (const i of [lat, lon]) i.addEventListener('change', () => show(true));
+  }
+  show(true);
+  return h('div', { class: 'full' }, el, editable ? h('div', { class: 'btn-row' },
+    h('span', { class: 'hint' }, 'Click the map to set the location.'),
+    useMyLocation ? h('button', { type: 'button', class: 'small', onclick: () => {
+      if (!navigator.geolocation) return toast('Geolocation unavailable', true);
+      navigator.geolocation.getCurrentPosition((p) => set(L.latLng(p.coords.latitude, p.coords.longitude), true),
+        (e) => toast('Location: ' + e.message, true), { enableHighAccuracy: true, timeout: 10000 });
+    } }, '📍 Use my location') : null,
+    h('button', { type: 'button', class: 'small ghost', onclick: () => { lat.value = lon.value = ''; show(); } }, 'Clear')) : null);
 }
 
 async function editRecord(entity, rec, defaults = {}) {
@@ -249,26 +297,23 @@ async function editRecord(entity, rec, defaults = {}) {
     ...(entity === 'incidents' && myAdminPrograms().length ? { programs: myAdminPrograms() } : {}), ...defaults };
   const err = h('div', { class: 'err' });
   const form = h('form', { class: 'grid-form', onsubmit: (e) => { e.preventDefault(); save(); } });
-  for (const f of spec.fields) {
-    if (f.hidden) continue;
-    const full = f.type === 'textarea' || f.type === 'refs';
+  const placeholders = PLACEHOLDERS[entity] || {};
+  // a new incident is always active, so don't ask
+  const shown = spec.fields.filter((f) => !f.hidden && !(isNew && entity === 'incidents' && f.name === 'status'));
+  const sections = FORM_SECTIONS[entity] || [[null, shown.map((f) => f.name)]];
+  const ordered = sections.flatMap(([head, names]) => [head, ...names.map((n) => shown.find((f) => f.name === n))]).filter(Boolean);
+  for (const f of ordered) {
+    if (typeof f === 'string') { form.append(h('h4', { class: 'full form-section' }, f)); continue; }
+    const full = f.type === 'textarea' || f.type === 'refs' || (entity === 'incidents' && ['title', 'location'].includes(f.name));
     // <div> (not <label>) around checklists so clicking the caption doesn't toggle the first box
     form.append(h(f.type === 'refs' ? 'div' : 'label', { class: (full ? 'full ' : '') + (f.type === 'refs' ? 'field' : '') },
-      f.label + (f.required ? ' *' : ''), fieldInput(f, data[f.name], refs, !editable)));
+      f.label + (f.required ? ' *' : ''), fieldInput(f, data[f.name], refs, !editable, placeholders[f.name])));
+    if (f.name === 'lon' && (editable || data.lat != null)) form.append(locationPicker(form, editable, entity !== 'checkins'));
     if (entity === 'incidents' && f.name === 'visibility') {
       form.append(h('div', { class: 'full hint' },
         '🔒 Restricted incidents (with their log, check-ins, reports and chat) are visible only to admins, the person who opened it, ' +
         'members of the assigned programs, and users of the served agencies. Open incidents are visible to everyone signed in.'));
     }
-  }
-  if (editable && spec.fields.some((f) => f.name === 'lat')) {
-    form.append(h('div', { class: 'full' }, h('button', { type: 'button', class: 'small', onclick: () => {
-      if (!navigator.geolocation) return toast('Geolocation unavailable', true);
-      navigator.geolocation.getCurrentPosition((p) => {
-        form.elements.lat.value = p.coords.latitude.toFixed(5);
-        form.elements.lon.value = p.coords.longitude.toFixed(5);
-      }, (e) => toast('Location: ' + e.message, true), { enableHighAccuracy: true, timeout: 10000 });
-    } }, '📍 Use my location')));
   }
   if (rec && rec.nws_sent) form.append(h('div', { class: 'full ok-note' }, '✅ Reported to NWS: ', rec.nws_sent));
   if (rec && entity === 'reports' && ['storm_report', 'damage'].includes(rec.kind) && !rec.nws_sent && S.me &&
@@ -281,8 +326,7 @@ async function editRecord(entity, rec, defaults = {}) {
 
   async function save() {
     const body = {};
-    for (const f of spec.fields) {
-      if (f.hidden) continue;
+    for (const f of shown) {
       body[f.name] = f.type === 'refs' ? pickValue(form.querySelector(`[data-pick="${f.name}"]`)) : form.elements[f.name].value;
     }
     if (entity === 'incidents' && body.visibility === 'restricted' && !body.programs.length && !body.agencies.length &&
@@ -310,7 +354,7 @@ async function editRecord(entity, rec, defaults = {}) {
   const actions = [];
   if (rec && rec.can_delete) actions.push(h('button', { class: 'danger left', onclick: del }, 'Delete'));
   actions.push(h('button', { onclick: () => close() }, editable ? 'Cancel' : 'Close'));
-  if (editable) actions.push(h('button', { class: 'primary', onclick: save }, isNew ? 'Create' : 'Save'));
+  if (editable) actions.push(h('button', { class: 'primary', onclick: save }, isNew ? (entity === 'incidents' ? 'Open incident' : 'Create') : 'Save'));
   const extra = rec && (entity === 'programs' || entity === 'agencies') && S.me
     ? [entity === 'programs' ? logoPanel(rec) : null, membersPanel(entity, rec)] : null;
   const close = modal((isNew ? 'New ' : editable ? 'Edit ' : '') + spec.singular, [form, extra, err, meta], actions);
@@ -485,11 +529,21 @@ function markerLayer(rows, colorOf, popup, opts = {}) {
   return g;
 }
 
+// NEXRAD radar from Iowa Environmental Mesonet. Only works when the server/clients have internet.
+function radarLayer() {
+  const radar = L.tileLayer.wms('https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q.cgi', {
+    layers: 'nexrad-n0q-900913', format: 'image/png', transparent: true, opacity: 0.6,
+    attribution: 'NEXRAD: NWS / Iowa State Mesonet',
+  });
+  S.timers.push(setInterval(() => radar.setParams({ _t: Date.now() }), 120000));
+  return radar;
+}
+
 async function mapLayers(map, withControl) {
   const [inc, rep, prog, ag] = await Promise.all(['incidents', 'reports', 'programs', 'agencies'].map((e) => load(e).catch(() => [])));
   const layers = {
     'Incidents': markerLayer(inc.filter((i) => i.status !== 'closed'), (r) => color(r.priority), (r) =>
-      h('div', {}, h('b', {}, r.title), h('br'), badge(r.status), ' ', badge(r.priority), h('br'),
+      h('div', {}, h('b', {}, recLabel(r)), h('br'), badge(r.status), ' ', badge(r.priority), h('br'),
         h('a', { href: '#/incidents/' + r.id }, 'Open incident')), { radius: 11 }),
     'Reports (24h)': markerLayer(rep.filter((r) => Date.now() - new Date(r.created_at) < 864e5), (r) => color(r.severity), (r) =>
       h('div', {}, h('b', {}, r.title), h('br'), nice(r.kind), ' · ', ago(r.created_at), r.body ? h('p', {}, r.body.slice(0, 240)) : null), { radius: 6 }),
@@ -502,13 +556,7 @@ async function mapLayers(map, withControl) {
   };
   for (const l of Object.values(layers)) l.addTo(map);
   if (withControl) {
-    // NEXRAD radar from Iowa Environmental Mesonet. Only works when the server/clients have internet.
-    const radar = L.tileLayer.wms('https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q.cgi', {
-      layers: 'nexrad-n0q-900913', format: 'image/png', transparent: true, opacity: 0.6,
-      attribution: 'NEXRAD: NWS / Iowa State Mesonet',
-    });
-    S.timers.push(setInterval(() => radar.setParams({ _t: Date.now() }), 120000));
-    L.control.layers(null, { ...layers, 'NEXRAD Radar (online only)': radar }, { collapsed: false }).addTo(map);
+    L.control.layers(null, { ...layers, 'NEXRAD Radar (online only)': radarLayer() }, { collapsed: false }).addTo(map);
   }
 }
 
@@ -642,7 +690,7 @@ VIEWS.dashboard = async (root) => {
   const mapEl = h('div', { class: 'map' });
   const incList = active.length ? h('ul', { class: 'items' }, active.map((i) =>
     h('li', { onclick: () => { location.hash = '#/incidents/' + i.id; } },
-      h('div', { class: 't' }, lockIcon(i), isLocked(i) ? ' ' : '', i.title, ' ', badge(i.priority)),
+      h('div', { class: 't' }, lockIcon(i), isLocked(i) ? ' ' : '', recLabel(i), ' ', badge(i.priority)),
       h('div', { class: 's' }, nice(i.kind), ' · ', i.location || '—', ' · ', ago(i.updated_at)))))
     : h('div', { class: 'empty' }, 'No open incidents');
 
@@ -657,7 +705,7 @@ VIEWS.dashboard = async (root) => {
         h('h4', {}, `⚠ Incidents (${incs.filter((i) => i.status !== 'closed').length} open)`),
         incs.length ? h('ul', { class: 'items' }, incs.slice(0, 12).map((i) =>
           h('li', { onclick: () => { location.hash = '#/incidents/' + i.id; } },
-            h('div', { class: 't' }, lockIcon(i), isLocked(i) ? ' ' : '', i.title, ' ', badge(i.status), ' ', badge(i.priority)),
+            h('div', { class: 't' }, lockIcon(i), isLocked(i) ? ' ' : '', recLabel(i), ' ', badge(i.status), ' ', badge(i.priority)),
             h('div', { class: 's' }, [nice(i.kind), i.location, refNames(prog, i.programs)].filter(Boolean).join(' · ')))))
           : h('div', { class: 'empty' }, 'No incidents are serving your agency right now.'),
         h('h4', {}, `📡 Programs (${progs.length})`),
@@ -697,7 +745,7 @@ function listView(entity, opts = {}) {
   return async (root) => {
     const spec = S.schema.entities[entity];
     const rows = await load(entity);
-    const cols = spec.fields.filter((f) => f.list).slice(0, 7);
+    const cols = spec.fields.filter((f) => f.list).slice(0, 8);
     const refs = {};
     for (const f of cols) if (f.type === 'ref' || f.type === 'refs') refs[f.name] = await load(f.ref).catch(() => []);
     const statusField = spec.fields.find((f) => f.name === 'status');
@@ -718,6 +766,7 @@ function listView(entity, opts = {}) {
       if (f.type === 'ref') return refName(refs[f.name], v);
       if (f.type === 'refs') return refNames(refs[f.name], v);
       if (f.name === 'visibility') return v === 'restricted' ? badge('restricted') : h('span', { class: 'muted' }, 'open');
+      if (f.name === 'number') return h('span', { class: 'mono inc-no' }, v || '—');
       if (f.name === 'title' && entity === 'incidents') return [lockIcon(r), isLocked(r) ? ' ' : '', v];
       if (f.name === 'name' && entity === 'programs') return [programLogo(r, 20), v];
       if (f.name === 'status' && entity === 'programs') return programStatus(r);
@@ -748,205 +797,11 @@ VIEWS.agencies = listView('agencies');
 VIEWS.resources = listView('resources');
 
 VIEWS.incidents = async (root, params) => {
-  if (params[0]) return incidentDetail(root, +params[0]);
+  if (params[0]) return incidentDetail(root, +params[0], params[1]);
   return listView('incidents', { open: (r) => { location.hash = '#/incidents/' + r.id; } })(root);
 };
 
-async function incidentDetail(root, id) {
-  let inc;
-  try { inc = await api('GET', 'incidents/' + id); } catch (e) {
-    root.append(h('div', { class: 'empty' }, e.message, ' ', h('a', { href: '#/incidents' }, 'Back')));
-    return;
-  }
-  const [log, reps, res, checkins, allCheckins] = await Promise.all([
-    canRead('activity') ? api('GET', 'activity?incident_id=' + id).catch(() => []) : [],
-    load('reports').catch(() => []), load('resources').catch(() => []),
-    canRead('checkins') ? api('GET', 'checkins?incident_id=' + id).catch(() => []) : null,
-    load('checkins').catch(() => []),
-  ]);
-  const myReps = reps.filter((r) => r.incident_id === id);
-  const myRes = res.filter((r) => r.incident_id === id);
-  const [progRows, agRows] = await Promise.all([load('programs').catch(() => []), load('agencies').catch(() => [])]);
-  const kv = h('dl', { class: 'kv' });
-  for (const f of S.schema.entities.incidents.fields) {
-    const v = inc[f.name];
-    if (['title', 'description'].includes(f.name) || v == null || v === '' || (Array.isArray(v) && !v.length)) continue;
-    let shown;
-    if (f.type === 'refs') shown = refNames(f.ref === 'programs' ? progRows : agRows, v);
-    else if (f.name === 'visibility') shown = v === 'restricted' ? [badge('restricted'), ' assigned programs & served agencies only'] : 'Open to all users';
-    else shown = ['status', 'priority'].includes(f.name) ? badge(v) : f.choices ? nice(v) : v;
-    kv.append(h('dt', {}, f.label), h('dd', {}, shown));
-  }
-  kv.append(h('dt', {}, 'Opened'), h('dd', {}, fmtTime(inc.created_at), ' by ', inc.created_by || '?', ' ', originTag(inc)));
-
-  const entry = h('textarea', { placeholder: 'Log entry (ICS-214 style): what happened, who, actions taken…', 'data-keep': 'log-' + id });
-  const logCard = h('div', { class: 'card' }, h('h3', {}, '🕑 Activity Log',
-    h('button', { class: 'small right no-print', onclick: () => window.print() }, 'Print')),
-  canDo('activity', 'create') ? h('form', { class: 'card-body no-print', onsubmit: async (e) => {
-    e.preventDefault();
-    if (!entry.value.trim()) return;
-    try { await api('POST', 'activity', { incident_id: id, body: entry.value }); entry.value = ''; render(); }
-    catch (ex) { toast(ex.message, true); }
-  } }, entry, h('div', { style: 'margin-top:8px' }, h('button', { class: 'primary' }, 'Add entry'))) : null,
-  log.length ? h('ul', { class: 'timeline' }, log.map((l) => h('li', {},
-    h('div', { class: 'when' }, fmtTime(l.created_at), h('br'), l.created_by), h('div', { class: 'body' }, l.body))))
-    : h('div', { class: 'empty' }, canRead('activity') ? 'No log entries yet.' : 'Sign in to view the activity log.'));
-
-  const mapEl = h('div', { class: 'map' });
-  root.append(
-    h('div', { class: 'toolbar' }, h('a', { href: '#/incidents', class: 'btn no-print' }, '← Incidents'),
-      h('h2', {}, lockIcon(inc), isLocked(inc) ? ' ' : '', inc.title, ' ', badge(inc.status)),
-      canRead('messages') ? h('a', { class: 'btn no-print', href: '#/chat/incident-' + id }, '💬 Incident chat') : null,
-      S.me && inc.status === 'closed' ? h('a', { class: 'btn primary no-print', href: `/api/incidents/${id}/debrief.pdf`,
-        download: '', title: 'Download a PDF packet of everything recorded for this incident' }, '📄 Debrief kit (PDF)') : null,
-      S.me && canDo('reports', 'create') ? h('button', { onclick: () => editRecord('reports', null, { incident_id: id, lat: inc.lat, lon: inc.lon }) }, '+ Report') : null,
-      ...(inc.can_edit ? [] : myAdminPrograms().map((pid) => {
-        const on = (inc.programs || []).includes(pid);
-        const name = (progRows.find((p) => p.id === pid) || {}).name || 'my program';
-        return h('button', { class: 'no-print', title: 'You are a program admin of ' + name, onclick: async () => {
-          const programs = on ? inc.programs.filter((x) => x !== pid) : [...(inc.programs || []), pid];
-          try { await api('PUT', 'incidents/' + inc.id, { programs }); delete S.cache.incidents; toast(on ? 'Removed ' + name : 'Assigned to ' + name); render(); }
-          catch (e) { toast(e.message, true); }
-        } }, on ? '★ Remove ' + name : '★ Assign to ' + name);
-      })),
-      h('button', { class: inc.can_edit ? 'primary' : '', onclick: () => editRecord('incidents', inc) }, inc.can_edit ? 'Edit' : 'Details')),
-    h('div', { class: 'grid cols-2' },
-      h('div', { class: 'grid' },
-        h('div', { class: 'card' }, h('h3', {}, 'Overview'), h('div', { class: 'card-body' }, kv,
-          inc.description ? h('p', { style: 'white-space:pre-wrap' }, inc.description) : null)),
-        logCard),
-      h('div', { class: 'grid' },
-        inc.lat != null ? h('div', { class: 'card no-print' }, h('h3', {}, 'Location'), mapEl) : null,
-        h('div', { class: 'card' }, h('h3', {}, 'Reports (' + myReps.length + ')'),
-          myReps.length ? h('ul', { class: 'items' }, myReps.map((r) => h('li', { onclick: () => editRecord('reports', r) },
-            h('div', { class: 't' }, r.title, ' ', badge(r.severity)), h('div', { class: 's' }, nice(r.kind), ' · ', fmtTime(r.created_at), ' · ', r.created_by))))
-            : h('div', { class: 'empty' }, 'No reports linked.')),
-        canRead('resources') ? h('div', { class: 'card' }, h('h3', {}, 'Assigned Resources (' + myRes.length + ')'),
-          myRes.length ? h('ul', { class: 'items' }, myRes.map((r) => h('li', { onclick: () => editRecord('resources', r) },
-            h('div', { class: 't' }, r.name, ' ', badge(r.status)), h('div', { class: 's' }, nice(r.kind), ' · ', r.contact || '', ' · ', r.location || ''))))
-            : h('div', { class: 'empty' }, 'No resources assigned.')) : null)),
-    checkins ? netCard(id, checkins, allCheckins) : null);
-  if (inc.lat != null) {
-    const m = makeMap(mapEl, 'inc' + id);
-    if (!S.mapState['inc' + id]) m.setView([inc.lat, inc.lon], 10);
-    await mapLayers(m, false);
-  }
-}
-
-/* Net control check-in roster for one incident. Check-ins/outs are mirrored into the activity log. */
-function duration(fromIso, toIso) {
-  const m = Math.max(0, Math.round(((toIso ? new Date(toIso) : Date.now()) - new Date(fromIso)) / 60000));
-  return m < 60 ? m + 'm' : Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
-}
-
-function netCard(incId, rows, allRows) {
-  const editable = canDo('checkins', 'create');
-  const onNet = rows.filter((r) => r.status !== 'checked_out').sort((a, b) => a.id - b.id);
-  const off = rows.filter((r) => r.status === 'checked_out');
-  const withTraffic = onNet.filter((r) => r.traffic && r.traffic !== 'none');
-  // remember names/assignments from earlier nets so NCS can auto-fill by callsign
-  const known = {};
-  for (const r of allRows.slice().sort((a, b) => a.id - b.id)) known[r.callsign] = r;
-
-  const logEntry = (text) => api('POST', 'activity', { incident_id: incId, body: text }).catch(() => {});
-  const refresh = async (focusCall) => {
-    delete S.cache.checkins;
-    const typing = document.activeElement && document.activeElement.closest && document.activeElement.closest('.net-form');
-    await render();
-    // after a check-in, go back to the callsign box unless NCS already moved on to another field
-    if (focusCall && !typing) { const el = document.querySelector('[data-keep="ci-call-' + incId + '"]'); if (el) el.focus(); }
-  };
-  const upd = async (r, body, logText) => {
-    try { await api('PUT', 'checkins/' + r.id, body); if (logText) await logEntry(logText); refresh(); }
-    catch (e) { toast(e.message, true); }
-  };
-  const who = (r) => r.callsign + (r.name ? ` (${r.name})` : '');
-
-  let form = null;
-  if (editable) {
-    const call = h('input', { placeholder: 'Callsign *', class: 'mono', autocomplete: 'off', list: 'ci-calls-' + incId,
-      'data-keep': 'ci-call-' + incId, 'aria-label': 'Callsign',
-      oninput: () => {
-        const pos = call.selectionStart;
-        call.value = call.value.toUpperCase();
-        try { call.setSelectionRange(pos, pos); } catch { /* not focused */ }
-        const k = known[call.value.trim()];
-        if (k) { if (!name.value) name.value = k.name || ''; if (!asg.value) asg.value = k.assignment || ''; }
-      } });
-    const name = h('input', { placeholder: 'Name', 'data-keep': 'ci-name-' + incId, 'aria-label': 'Name' });
-    const asg = h('input', { placeholder: 'Location / assignment', 'data-keep': 'ci-asg-' + incId, 'aria-label': 'Location or assignment' });
-    const traf = h('select', { 'data-keep': 'ci-traf-' + incId, 'aria-label': 'Traffic', title: 'Traffic to pass' },
-      ['none', 'routine', 'priority', 'emergency'].map((t) => h('option', { value: t }, t === 'none' ? 'No traffic' : nice(t) + ' traffic')));
-    form = h('form', { class: 'net-form no-print', onsubmit: async (e) => {
-      e.preventDefault();
-      const cs = call.value.trim().toUpperCase();
-      if (!cs) return call.focus();
-      if (onNet.some((r) => r.callsign === cs)) { toast(cs + ' is already on the net', true); return; }
-      // snapshot + clear immediately so NCS can type the next station while this one saves
-      const v = { callsign: cs, name: name.value.trim(), assignment: asg.value.trim(), traffic: traf.value };
-      call.value = name.value = asg.value = ''; traf.value = 'none';
-      call.focus();
-      try {
-        await api('POST', 'checkins', { incident_id: incId, ...v });
-        await logEntry(`${cs}${v.name ? ' (' + v.name + ')' : ''} checked in` +
-          (v.assignment ? ' — ' + v.assignment : '') + (v.traffic !== 'none' ? ` — has ${v.traffic} traffic` : ''));
-        refresh(true);
-      } catch (ex) {
-        toast(ex.message, true);
-        if (!call.value) { call.value = v.callsign; name.value = v.name; asg.value = v.assignment; traf.value = v.traffic; }
-      }
-    } },
-    call, name, asg, traf, h('button', { class: 'primary' }, '＋ Check in'),
-    h('datalist', { id: 'ci-calls-' + incId }, Object.values(known).map((k) => h('option', { value: k.callsign }, k.name || ''))));
-  }
-
-  const statusCell = (r) => r.can_edit && r.status !== 'checked_out'
-    ? h('select', { class: 'mini', value: r.status, onchange: (e) => upd(r, { status: e.target.value }, `${who(r)} now ${nice(e.target.value)}`) },
-      ['checked_in', 'standby', 'assigned'].map((s) => h('option', { value: s }, nice(s))))
-    : badge(r.status);
-  const trafficCell = (r) => r.can_edit && r.status !== 'checked_out'
-    ? h('select', { class: 'mini traffic-' + (r.traffic || 'none'), value: r.traffic || 'none', onchange: (e) => {
-      const t = e.target.value;
-      upd(r, { traffic: t }, t === 'none' ? `${r.callsign} traffic passed` : `${who(r)} has ${t} traffic`);
-    } }, ['none', 'routine', 'priority', 'emergency'].map((t) => h('option', { value: t }, t === 'none' ? '—' : nice(t))))
-    : (r.traffic && r.traffic !== 'none' ? badge(r.traffic) : '—');
-  const actions = (r) => !editable ? null : !r.can_edit ? h('td', { class: 'no-print muted small', title: 'Only the operator who logged it, net control or a program admin can change it' }, '🔒') : h('td', { class: 'no-print', style: 'white-space:nowrap' },
-    r.status !== 'checked_out'
-      ? h('button', { class: 'small', title: 'Check out', onclick: () => upd(r, { status: 'checked_out', checked_out_at: new Date().toISOString() }, `${who(r)} checked out`) }, 'Check out')
-      : h('button', { class: 'small', title: 'Check this station back in', onclick: async () => {
-        if (onNet.some((x) => x.callsign === r.callsign)) return toast(r.callsign + ' is already on the net', true);
-        try {
-          await api('POST', 'checkins', { incident_id: incId, callsign: r.callsign, name: r.name, assignment: r.assignment });
-          await logEntry(`${who(r)} checked back in`); refresh();
-        } catch (e) { toast(e.message, true); }
-      } }, 'Re-check in'),
-    ' ', h('button', { class: 'small ghost', title: 'Edit details', onclick: () => editRecord('checkins', r) }, '✎'));
-
-  const row = (r, i) => h('tr', { class: [r.status === 'checked_out' ? 'out' : '', r.status !== 'checked_out' && r.traffic && r.traffic !== 'none' ? 'has-' + r.traffic : ''].join(' ') },
-    h('td', { class: 'muted mono' }, i == null ? '' : i + 1),
-    h('td', { class: 'mono', style: 'font-weight:700' }, r.callsign),
-    h('td', {}, r.name || ''),
-    h('td', {}, r.assignment || '', r.notes ? h('div', { class: 'muted', style: 'font-size:12px' }, r.notes) : null),
-    h('td', {}, statusCell(r)),
-    h('td', {}, trafficCell(r)),
-    h('td', { class: 'mono muted' }, fmtTime(r.created_at, false)),
-    h('td', { class: 'mono muted' }, r.status === 'checked_out'
-      ? fmtTime(r.checked_out_at || r.updated_at, false) + ' (' + duration(r.created_at, r.checked_out_at || r.updated_at) + ')'
-      : duration(r.created_at)),
-    actions(r));
-
-  return h('div', { class: 'card', style: 'margin-top:16px' },
-    h('h3', {}, '📻 Net Check-ins',
-      h('span', { class: 'muted', style: 'font-weight:500;font-size:13px' },
-        ` ${onNet.length} on net` + (withTraffic.length ? ` · ${withTraffic.length} with traffic` : '') + (off.length ? ` · ${off.length} checked out` : ''))),
-    form,
-    rows.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'data net-table' },
-      h('thead', {}, h('tr', {}, ['#', 'Callsign', 'Name', 'Location / Assignment', 'Status', 'Traffic', 'In', 'Out / On net'].map((t) => h('th', {}, t)),
-        editable ? h('th', { class: 'no-print' }, '') : null)),
-      h('tbody', {}, onNet.map((r, i) => row(r, i)), off.map((r) => row(r, null)))))
-      : h('div', { class: 'empty' }, editable ? 'No stations checked in yet. Enter a callsign above and press Enter.' : 'No stations checked in yet.'));
-}
-
+// incidentDetail (the incident page and its net log) lives in incident.js
 // VIEWS.reports (Situation Awareness) lives in warroom.js
 
 VIEWS.map = async (root) => {
@@ -961,7 +816,7 @@ VIEWS.chat = async (root, params) => {
   const channel = params[0] || 'general';
   const [msgs, inc] = await Promise.all([load('messages'), load('incidents').catch(() => [])]);
   const chans = [['general', '# general'], ['ops', '# ops'], ['net-control', '# net-control'],
-    ...inc.filter((i) => i.status !== 'closed').map((i) => ['incident-' + i.id, '⚠ ' + i.title])];
+    ...inc.filter((i) => i.status !== 'closed').map((i) => ['incident-' + i.id, '⚠ ' + recLabel(i)])];
   if (!chans.some((c) => c[0] === channel)) chans.push([channel, '# ' + channel]);
   const list = h('div', { class: 'msgs' });
   const mine = msgs.filter((m) => (m.channel || 'general') === channel).slice().reverse();

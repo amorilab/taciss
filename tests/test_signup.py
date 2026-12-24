@@ -2,7 +2,7 @@
 import json, os, shutil, sqlite3, subprocess, sys, tempfile, time, urllib.request, urllib.error, http.cookiejar
 
 APP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app", "taciss.py")
-PORT = 8096
+PORT = 8098
 data = tempfile.mkdtemp(prefix="taciss-signup-")
 env = dict(os.environ, TACISS_DATA=data, TACISS_APRS="0")
 PW = "correct-horse-1"

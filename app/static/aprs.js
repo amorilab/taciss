@@ -193,7 +193,7 @@ VIEWS.aprs = async (root) => {
     } }, h('option', { value: '' }, 'Fill from an open incident…'));
     load('incidents').then((rows) => {
       state.incs = rows.filter((i) => i.status !== 'closed');
-      incSel.append(...state.incs.map((i) => h('option', { value: i.id }, i.title + (i.lat == null ? ' (no location)' : ''))));
+      incSel.append(...state.incs.map((i) => h('option', { value: i.id }, recLabel(i) + (i.lat == null ? ' (no location)' : ''))));
     }).catch(() => {});
     const here = h('button', { type: 'button', class: 'small', onclick: () => {
       if (!navigator.geolocation) return toast('This browser can’t share its location.', true);

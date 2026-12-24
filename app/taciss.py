@@ -135,6 +135,7 @@ ENTITIES = {
         "create": "operator", "edit": "owner", "delete": "owner",  # owner = submitter, program admin or server admin (Handler.can_modify)
         "program_admin_create": True,  # program admins may add these even below the create role
         "fields": [
+            F("number", "Number", list=True, hidden=True),  # e.g. 27-001, see next_incident_number
             F("title", "Title", required=True, list=True),
             F("kind", "Type", choices=INCIDENT_KINDS, list=True, default="severe_weather"),
             F("status", "Status", choices=["active", "monitoring", "closed"], list=True, default="active"),
@@ -171,6 +172,9 @@ ENTITIES = {
               default="checked_in"),
             F("traffic", "Traffic", choices=["none", "routine", "priority", "emergency"], list=True, default="none"),
             F("checked_out_at", "Checked out at"),
+            F("qth", "Home location (city, state)"),  # filled in by the callsign lookup
+            F("grid", "Grid square"),
+            F("lat", "Latitude", "real"), F("lon", "Longitude", "real"),
             F("notes", "Notes", "textarea"),
         ],
     },
@@ -273,6 +277,7 @@ SETTINGS_DEFAULTS = {
     "org_name": "Tactical Amateur Communication Information Sharing System",
     "seoc_level": "normal",  # normal | monitoring | partial | full
     "banner": "",
+    "callsign_lookup": "1",  # fill in net check-ins from public license data (HamDB, callook.info)
     "signup_enabled": "1",  # sign-in page offers "Request an account"; an admin must approve each one
     "map_lat": "35.86", "map_lon": "-86.35", "map_zoom": "7",
     "tile_url": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
@@ -350,6 +355,50 @@ def out_row(entity, row):
         if f["type"] == "refs":
             d[f["name"]] = parse_refs(d.get(f["name"]))
     return d
+
+
+INCIDENT_NO_RE = re.compile(r"(\d{2})-(\d{3,5})([A-Z]?)")
+
+
+def next_incident_number(con, created_at):
+    """'27-001': two-digit year the incident was opened (server's local time) and a count that restarts each year.
+    The last number used is remembered, so a deleted incident's number isn't given out again."""
+    yy = f"{datetime.fromisoformat(created_at.replace('Z', '+00:00')).astimezone():%y}"
+    key = f"incident_seq_{yy}"
+    # writing first takes the database lock, so two incidents opened at once can't get the same number
+    con.execute("INSERT INTO mesh_meta(key, value) VALUES (?, '0') ON CONFLICT(key) DO UPDATE SET value = value", (key,))
+    last = int(con.execute("SELECT value FROM mesh_meta WHERE key = ?", (key,)).fetchone()[0])
+    for (n,) in con.execute("SELECT number FROM incidents WHERE number LIKE ?", (yy + "-%",)):
+        m = INCIDENT_NO_RE.fullmatch(n)
+        if m:
+            last = max(last, int(m.group(2)))
+    con.execute("UPDATE mesh_meta SET value = ? WHERE key = ?", (str(last + 1), key))
+    return f"{yy}-{last + 1:03d}"
+
+
+def number_incidents(con):
+    """Number incidents from before numbering existed, oldest first. Another node's incidents get theirs from that
+    node. Not logged as a mesh change: that would outrank edits a peer made but hasn't synced yet."""
+    for r in con.execute("SELECT id, created_at FROM incidents WHERE number IS NULL AND (mesh_origin IS NULL OR mesh_origin = ?) "
+                         "ORDER BY created_at, id", (NODE["id"],)).fetchall():
+        con.execute("UPDATE incidents SET number = ? WHERE id = ?", (next_incident_number(con, r["created_at"]), r["id"]))
+
+
+def split_incident_number(con, number, events):
+    """Nodes that were apart can both open e.g. 27-004. The first one opened keeps it; the node that opened the
+    other makes its own 27-004B, so anything written down is still recognizable."""
+    rows = con.execute("SELECT * FROM incidents WHERE number = ? ORDER BY created_at, mesh_uid", (number,)).fetchall()
+    for row in rows[1:]:
+        if row["mesh_origin"] != NODE["id"]:
+            continue
+        base = number.rstrip("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        used = {r[0] for r in con.execute("SELECT number FROM incidents WHERE number LIKE ?", (base + "%",))}
+        new = next((base + c for c in "BCDEFGHIJKLMNOPQRSTUVWXYZ" if base + c not in used), None)
+        if new:
+            con.execute("UPDATE incidents SET number = ? WHERE id = ?", (new, row["id"]))
+            mesh_stamp(con, "incidents", row["id"])
+            now = con.execute("SELECT * FROM incidents WHERE id = ?", (row["id"],)).fetchone()
+            events.append(change_event(con, "incidents", "update", row["id"], now, row))
 
 
 def incident_channel(channel):
@@ -440,6 +489,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS audit (
             id INTEGER PRIMARY KEY, ts TEXT NOT NULL, username TEXT, ip TEXT,
             action TEXT NOT NULL, entity TEXT, entity_id INTEGER, detail TEXT);
+        CREATE TABLE IF NOT EXISTS callsigns (call TEXT PRIMARY KEY, data TEXT NOT NULL, fetched REAL NOT NULL);
         """)
         for name, spec in ENTITIES.items():
             cols = ["id INTEGER PRIMARY KEY", "created_at TEXT NOT NULL", "updated_at TEXT NOT NULL",
@@ -475,6 +525,7 @@ def init_db():
         con.execute("UPDATE settings SET value = ? WHERE key = 'org_name' AND value = ?",
                     (SETTINGS_DEFAULTS["org_name"], "Tactical Communications & Incident Situational Sharing"))
         mesh_init(con)
+        number_incidents(con)
         con.execute("DELETE FROM sessions WHERE expires_at < ?", (time.time(),))
         con.commit()
     finally:
@@ -2449,8 +2500,10 @@ def mesh_localize(con, entity, data):
             d["channel"] = f"incident-{lid}"
     rec = clean_record(entity, d, partial=False)
     for f in ENTITIES[entity]["fields"]:
-        if f.get("hidden"):
-            v = d.get(f["name"])
+        if f.get("hidden") and f["name"] in d:  # absent = sent by an older version: keep what we have
+            v = d[f["name"]]
+            if f["name"] == "number" and not INCIDENT_NO_RE.fullmatch(str(v)):
+                continue
             rec[f["name"]] = None if v is None else str(v)[:MAX_TEXT]
     for k in ("created_at", "updated_at"):
         v = d.get(k)
@@ -2511,6 +2564,8 @@ def mesh_apply(con, it, events):
     new = con.execute(f"SELECT * FROM {entity} WHERE id = ?", (rid,)).fetchone()
     mesh_log_put(con, uid, entity, origin, ver, False, data)  # relay exactly what we got
     events.append(change_event(con, entity, action, rid, new, row))
+    if entity == "incidents" and new["number"]:
+        split_incident_number(con, new["number"], events)
     return "applied"
 
 
@@ -3327,6 +3382,7 @@ def _duration(a, b):
 def build_debrief(con, inc, user, settings):
     """Everything recorded for one incident as a PDF debrief packet. Returns (pdf bytes, file name)."""
     iid = inc["id"]
+    no = inc.get("number") or f"#{iid}"
 
     def q(sql, *a):
         return [dict(r) for r in con.execute(sql, a)]
@@ -3367,8 +3423,8 @@ def build_debrief(con, inc, user, settings):
 
     site = settings.get("site_name") or "TACISS"
     generated = now_iso()
-    doc = PdfDoc(f"Debrief Kit - Incident #{iid}: {inc.get('title') or ''}",
-                 f"{site} incident #{iid} debrief kit  |  generated {_ts(generated)} by {user['username']}  |  times UTC")
+    doc = PdfDoc(f"Debrief Kit - Incident {no}: {inc.get('title') or ''}",
+                 f"{site} incident {no} debrief kit  |  generated {_ts(generated)} by {user['username']}  |  times UTC")
 
     # ---- cover
     band = 190
@@ -3377,7 +3433,7 @@ def build_debrief(con, inc, user, settings):
     doc.text(doc.M, doc.H - 70, site.upper(), "B", 13, ORANGE_RGB)
     doc.text(doc.M, doc.H - 88, settings.get("org_name") or "", "R", 9.5, (0.75, 0.79, 0.86))
     doc.text(doc.M, doc.H - 132, "INCIDENT DEBRIEF KIT", "B", 28, (1, 1, 1))
-    doc.text(doc.M, doc.H - 156, f"Incident #{iid}  |  Closed {_ts(closed_at)}", "R", 11, (0.85, 0.88, 0.93))
+    doc.text(doc.M, doc.H - 156, f"Incident {no}  |  Closed {_ts(closed_at)}", "R", 11, (0.85, 0.88, 0.93))
     doc.y = doc.H - band - 34
     doc.para(inc.get("title") or "(untitled incident)", "B", 20, gap=10)
     if (inc.get("visibility") or "open") == "restricted":
@@ -3414,7 +3470,7 @@ def build_debrief(con, inc, user, settings):
 
     # ---- 1. details
     doc.new_page()
-    doc.heading("1. Incident details", f"Incident #{iid}")
+    doc.heading("1. Incident details", f"Incident {no}")
     rows = []
     for f in ENTITIES["incidents"]["fields"]:
         if f["name"] == "description":
@@ -3459,8 +3515,8 @@ def build_debrief(con, inc, user, settings):
                 ", ".join(f"{src} ({n})" if n else f"{src} (edits)" for src, n in t["what"].items())]
                for k, t in sorted(tally.items())])
     doc.subheading("Stations on the net")
-    doc.table([("Callsign", .16), ("Name", .24), ("Assignment", .32), ("Final status", .14), ("Traffic", .14)],
-              [[c.get("callsign"), c.get("name"), c.get("assignment"), _nice(c.get("status")), _nice(c.get("traffic"))]
+    doc.table([("Callsign", .14), ("Name", .2), ("Home", .2), ("Assignment", .22), ("Final status", .13), ("Traffic", .11)],
+              [[c.get("callsign"), c.get("name"), c.get("qth"), c.get("assignment"), _nice(c.get("status")), _nice(c.get("traffic"))]
                for c in checkins])
 
     # ---- 3. timeline
@@ -3551,7 +3607,104 @@ def build_debrief(con, inc, user, settings):
         doc.text(x, doc.y - 11, label, "R", 8.5, MUTED_INK)
 
     slug = re.sub(r"[^a-z0-9]+", "-", (inc.get("title") or "incident").lower()).strip("-")[:40] or "incident"
-    return doc.render(f"TACISS {VERSION}"), f"debrief-incident-{iid}-{slug}.pdf"
+    return doc.render(f"TACISS {VERSION}"), f"debrief-incident-{inc.get('number') or iid}-{slug}.pdf"
+
+
+# --------------------------------------------------------------------------
+# Callsign lookup: public license records, no account needed. HamDB covers the US, Canada and more;
+# callook.info (FCC) is the backup. Answers are kept, so stations seen before also work offline.
+# --------------------------------------------------------------------------
+CALLBOOK_LIMITER = LoginLimiter(limit=400, window=3600)  # new lookups per user
+CALL_CLASSES = {"N": "Novice", "T": "Technician", "G": "General", "A": "Advanced", "E": "Extra"}
+
+
+def base_callsign(call):
+    """'w4abc-9' / 'W4ABC/M' / 'VE3/W4ABC' -> 'W4ABC'; None when it isn't an amateur callsign."""
+    parts = [p.split("-")[0] for p in str(call or "").strip().upper().split("/")]
+    return max((p for p in parts if CALL_RE.match(p)), key=len, default=None)
+
+
+def _person(s):
+    s = " ".join(str(s or "").split())
+    return s.title() if s.isupper() else s
+
+
+def _callbook_record(call, name, first, city, state, grid, lat, lon, cls, expires, country, source):
+    try:
+        # about half a mile: enough for a net map without pinpointing anyone's house
+        lat, lon = round(float(lat), 2), round(float(lon), 2)
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180) or (lat == 0 and lon == 0):
+            raise ValueError
+    except (TypeError, ValueError):
+        lat = lon = None
+    grid = str(grid or "")
+    grid = grid[:6] if re.fullmatch(r"[A-Ra-r]{2}\d\d([A-Xa-x]{2})?.*", grid) else ""
+    return {"call": call, "found": True, "name": name[:100], "first": first[:60],
+            "qth": ", ".join(x for x in (_person(city), str(state or "").strip().upper()) if x)[:100],
+            "grid": grid, "lat": lat, "lon": lon, "class": CALL_CLASSES.get(str(cls or "").strip().upper()[:1], ""),
+            "expires": str(expires or "")[:20], "country": str(country or "")[:60], "source": source}
+
+
+def callbook_hamdb(call):
+    d = FEEDS.get(f"https://api.hamdb.org/v1/{call}/json/taciss", timeout=8, limit=100_000)["hamdb"]["callsign"]
+    if str(d.get("call") or "").upper() != call:
+        return None
+    first = _person(d.get("fname"))
+    last = str(d.get("name") or "").strip()
+    name = " ".join(x for x in (first, _person(last)) if x) if first else last  # no first name = a club: leave as is
+    return _callbook_record(call, name, first, d.get("addr2"), d.get("state"), d.get("grid"), d.get("lat"), d.get("lon"),
+                            d.get("class"), d.get("expires"), d.get("country"), "HamDB")
+
+
+def callbook_callook(call):
+    d = FEEDS.get(f"https://callook.info/{call}/json", timeout=8, limit=100_000)
+    if d.get("status") == "UPDATING":
+        raise ValueError("callook.info is updating")
+    if d.get("status") != "VALID" or str(d["current"]["callsign"]).upper() != call:
+        return None
+    person = d.get("type") == "PERSON"
+    name = str(d.get("name") or "").strip()
+    if person and "," in name:
+        last, rest = name.split(",", 1)
+        name = f"{rest.strip()} {last}"
+    if person:
+        name = _person(name)
+    m = re.match(r"(.*?),?\s+([A-Z]{2})\s+\d{5}", str((d.get("address") or {}).get("line2") or ""))
+    loc = d.get("location") or {}
+    return _callbook_record(call, name, name.split(" ")[0] if person else "", m and m.group(1), m and m.group(2),
+                            loc.get("gridsquare"), loc.get("latitude"), loc.get("longitude"),
+                            d["current"].get("operClass"), (d.get("otherInfo") or {}).get("expiryDate"),
+                            "United States", "callook.info")
+
+
+def callbook_lookup(con, call, username):
+    row = con.execute("SELECT data, fetched FROM callsigns WHERE call = ?", (call,)).fetchone()
+    saved = json.loads(row["data"]) if row else None
+    if saved and time.time() - row["fetched"] < (30 if saved["found"] else 1) * DAY:
+        return saved
+    if CALLBOOK_LIMITER.blocked(username):
+        raise ApiError(429, "Too many callsign lookups. Try again later.")
+    CALLBOOK_LIMITER.fail(username)
+    answered = False
+    for source in (callbook_hamdb, callbook_callook):
+        try:
+            data = source(call)
+            answered = True
+        except Exception:  # offline, source down or an unexpected reply: try the other one
+            continue
+        if data:
+            break
+    else:
+        if not answered:
+            if saved:
+                return saved
+            raise ApiError(502, "Callsign lookup isn't reachable right now. Enter the station by hand.")
+        data = {"call": call, "found": False}
+    con.execute("INSERT INTO callsigns(call, data, fetched) VALUES (?,?,?) "
+                "ON CONFLICT(call) DO UPDATE SET data = excluded.data, fetched = excluded.fetched",
+                (call, json.dumps(data), time.time()))
+    con.commit()
+    return data
 
 
 # --------------------------------------------------------------------------
@@ -3932,6 +4085,8 @@ class Handler(BaseHTTPRequestHandler):
                                    "pending_users": self.pending_count() if u and u["role"] == "admin" else 0})
         if head == "weather":
             return self.api_weather(method, parts[1:], qs)
+        if head == "callsign" and len(parts) == 2 and method == "GET":
+            return self.api_callsign(parts[1])
         if head == "aprs":
             return self.api_aprs(method, parts[1:], qs)
         if head == "meshcore":
@@ -4871,7 +5026,7 @@ class Handler(BaseHTTPRequestHandler):
                 v = ",".join(c for c in re.split(r"[\s,]+", v.upper()) if c)
                 if v and not re.fullmatch(r"[A-Z0-9-]{2,10}(,[A-Z0-9-]{2,10})*", v):
                     raise ApiError(400, "meshcore_regions must be area codes like BNA,TYS,CHA.")
-            if k in ("signup_enabled", "feeds_enabled", "mesh_enabled", "mesh_discoverable", "aprs_enabled", "aprs_tx_enabled",
+            if k in ("signup_enabled", "callsign_lookup", "feeds_enabled", "mesh_enabled", "mesh_discoverable", "aprs_enabled", "aprs_tx_enabled",
                      "meshcore_enabled") and v not in ("0", "1"):
                 raise ApiError(400, f"{k} must be 0 or 1.")
             if k == "seoc_level" and v not in SEOC_LEVELS:
@@ -5009,6 +5164,16 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(405, "Method not allowed.")
 
     # ---- generic entities ---------------------------------------------------
+    def api_callsign(self, call):
+        """GET /api/callsign/<call>: name and home area from public license records, to fill in a net check-in."""
+        u = self.require("viewer")
+        if self.get_settings().get("callsign_lookup") != "1":
+            raise ApiError(403, "Callsign lookup is turned off on this server.")
+        base = base_callsign(call)
+        if not base:
+            return self.send_json({"call": call.upper()[:20], "found": False})
+        self.send_json(callbook_lookup(self.con, base, u["username"]))
+
     def api_debrief(self, rid):
         """GET /api/incidents/<id>/debrief.pdf - the debrief kit for a closed incident."""
         u = self.require("viewer")
@@ -5144,6 +5309,8 @@ class Handler(BaseHTTPRequestHandler):
             self.check_refs(entity, rec)
             ts = now_iso()
             rec.update(created_at=ts, updated_at=ts, created_by=u["username"], updated_by=u["username"])
+            if entity == "incidents":
+                rec["number"] = next_incident_number(self.con, ts)
             cols = list(rec)
             cur = self.con.execute(
                 f"INSERT INTO {entity} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",

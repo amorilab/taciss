@@ -30,7 +30,7 @@ Updating a running server: `sudo taciss update`. See [Updates and releases](#upd
 ## Features
 
 - **Dashboard**: SEOC activation level bar (Normal / Monitoring / Partial / Full), local and Zulu clocks, open incidents, recent reports, program map and status counts
-- **Incidents**: type, priority, status, IC/net control, frequency and location. Each incident has its own **ICS-214-style activity log** (printable), linked reports, assigned resources and a chat channel. Closed incidents leave the list; pick **Past (closed)** in its status filter to see them. Incidents can be **open** to everyone or **🔒 restricted** to their assigned programs and served agencies.
+- **Incidents**: numbered by year (`27-001`, `27-002`…), with type, priority, status, IC/net control, frequency and location. Each incident has its own **ICS-214-style activity log** (printable), linked reports, assigned resources and a chat channel. Closed incidents leave the list; pick **Past (closed)** in its status filter to see them. Incidents can be **open** to everyone or **🔒 restricted** to their assigned programs and served agencies.
 - **Situation Awareness**: your SITREPs, storm, damage, net and shelter reports (viewers can submit them too, which suits spotters in the field), alongside live NWS/SPC/Spotter Network storm reports, NWS warnings, radar, a camera wall, and power and internet outages. Storm and damage reports can be handed off to the NWS. See [Situation Awareness](#situation-awareness).
 - **Programs**: ARES/RACES/Skywarn/CERT groups with coordinator, callsign, frequencies/tones, counties and status
 - **Agencies**: served agencies with contact info
@@ -352,6 +352,16 @@ TACISS_PUBLIC_URL=https://taciss.com
 ```
 
 Facebook caches previews. After changing anything, paste the address into the [Facebook Sharing Debugger](https://developers.facebook.com/tools/debug/) and click **Scrape Again**.
+
+## Incident page and net log
+
+Each incident gets a number when it's opened: the two-digit year, then a count that starts over at 001 each January (server's local time). Numbers aren't reused after a delete. If two linked TACISS nodes hand out the same number while they're apart, the one opened first keeps it and the other gets a letter, such as `27-004B`.
+
+The key facts stay at the top of the page, where you can also change the status. Below them are tabs: **Overview**, **Net**, **Log**, **Reports**, **Resources** and **Map**. When opening or editing an incident, click the small map to set its location.
+
+**Logging a net:** on the **Net** tab, type a callsign. TACISS fills in the name and home city, and puts the station on the net map. Every check-in and check-out goes in the activity log. **Close net** checks everyone out.
+
+**Callsign lookup** uses public license records from [HamDB](https://hamdb.org) (US, Canada and others), with [callook.info](https://callook.info) (FCC) as the backup, so no account or key is needed. Each callsign links to its QRZ page. The server does the lookup and keeps the answers, so stations seen before also work offline. For others, check them in by hand and press **🔎 Fill in missing** once you're online. Street addresses aren't stored, and map positions are rounded to about half a mile. Pins show the area of the license address; to show where a station really is, press ✎ and move its pin. Turn lookup off in **Admin → General**.
 
 ## Incident debrief kit
 

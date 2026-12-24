@@ -4,8 +4,9 @@
 /* Settings by section. Each field: [key, label, options]
    options: type 'onoff' | 'secret' | 'lines', hint, full (full width) */
 const ADMIN_SETTINGS = {
-  general: { icon: '⚙', label: 'General', intro: 'The name shown at the top of every page and on the sign-in page.', fields: [
-    ['site_name', 'Site name'], ['org_name', 'Organization / subtitle']] },
+  general: { icon: '⚙', label: 'General', intro: 'The name shown at the top of every page and on the sign-in page, and help with net logging.', fields: [
+    ['site_name', 'Site name'], ['org_name', 'Organization / subtitle'],
+    ['callsign_lookup', 'Callsign lookup for net check-ins', { type: 'onoff', hint: 'Sends each callsign to HamDB or callook.info to get the name and home area from public license records.' }]] },
   map: { icon: '🗺', label: 'Map', intro: 'Where maps open, and where the base map comes from.', fields: [
     ['map_lat', 'Map center latitude'], ['map_lon', 'Map center longitude'], ['map_zoom', 'Map zoom', { hint: 'Higher is closer in. 7 fits a state.' }],
     ['tile_url', 'Map tile URL', { full: true, hint: 'Point this at a local tile server for offline maps.' }],

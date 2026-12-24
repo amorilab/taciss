@@ -86,7 +86,7 @@ try:
     check("close incident", s == 200)
     s, (pdf, hdr) = A.call("GET", f"incidents/{iid}/debrief.pdf", raw=True)
     check("closed incident: PDF downloads", s == 200 and hdr.get("Content-Type") == "application/pdf", hdr)
-    check("file name in Content-Disposition", f"debrief-incident-{iid}-tornado-warning-exercise.pdf"
+    check("file name in Content-Disposition", f"debrief-incident-{inc['number']}-tornado-warning-exercise.pdf"
           in hdr.get("Content-Disposition", ""), hdr.get("Content-Disposition"))
     check("valid PDF header and trailer", pdf.startswith(b"%PDF-1.4") and pdf.rstrip().endswith(b"%%EOF"))
     # xref offsets point at the objects they claim to
