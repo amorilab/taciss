@@ -181,19 +181,7 @@ VIEWS.reports = async (root) => {
 
   /* cameras wall, power, internet */
   if (live) {
-    const wallIds = JSON.parse(store('taciss-wall') || 'null');
-    const wall = (wallIds ? camRows.filter((c) => wallIds.includes(c.id)) : camRows).filter((c) => c.img).slice(0, 12);
-    const camCard = h('div', { class: 'card' }, h('h3', {}, '📷 Camera wall',
-      h('span', { class: 'right btn-row' },
-        camRows.length ? h('button', { class: 'small', onclick: () => pickWall(camRows, wallIds) }, 'Choose cameras') : null,
-        canDo('cameras', 'create') ? h('a', { class: 'btn small', href: '#/cameras' }, 'Manage cameras') : null)),
-      wall.length ? h('div', { class: 'cam-wall' }, wall.map((c) => h('figure', { class: 'cam', onclick: () => camModal(c) },
-        h('img', { src: c.img + '?t=' + Math.floor(Date.now() / 60000), alt: c.name, loading: 'lazy',
-          onerror: (e) => { e.target.replaceWith(h('div', { class: 'cam-off' }, 'No image')); } }),
-        h('figcaption', {}, c.name, h('span', { class: 'muted' }, ' · ', c.src)))))
-        : h('div', { class: 'empty' }, 'No cameras yet. Add weather or traffic cameras (any snapshot-image URL) in Manage cameras, ',
-          'or add a free Windy.com key / a TDOT SmartWay key in Admin to pull them in automatically.'),
-      cams && cams.error ? feedNote(cams) : null);
+    const camCard = cameraWall(camRows, cams);
 
     const pw = power || {};
     const powerCard = h('div', { class: 'card' }, h('h3', {}, '⚡ Power outages'),
@@ -286,13 +274,64 @@ VIEWS.reports = async (root) => {
   }, 60000));
 };
 
+/* The camera wall: your chosen cameras, or every camera filtered by source, state and text. */
+const WALL_STEP = 12, WALL_MAX = 24;
+function cameraWall(camRows, feed) {
+  const withImg = camRows.filter((c) => c.img);
+  const picked = JSON.parse(store('taciss-wall') || 'null');
+  const saved = JSON.parse(store('taciss-wall-filter') || '{}');
+  const uniq = (k) => [...new Set(withImg.map((c) => c[k]).filter(Boolean))].sort();
+  const option = (v, label) => h('option', { value: v }, label);
+  const has = (list, v) => (list.includes(v) ? v : '');
+  const srcs = uniq('src'), states = uniq('state');
+  const src = h('select', { 'aria-label': 'Camera source', value: saved.src === '*' && picked ? '*' : has(srcs, saved.src) || (picked ? '' : '*') },
+    picked ? option('', 'My cameras') : null, option('*', 'All sources'), srcs.map((x) => option(x, x)));
+  const state = h('select', { 'aria-label': 'State', value: has(states, saved.state) }, option('', 'All states'), states.map((x) => option(x, x)));
+  const q = h('input', { type: 'search', placeholder: 'Road, river or county…', 'aria-label': 'Search cameras', 'data-keep': 'wall-q' });
+  const body = h('div', {});
+  let limit = S.wallLimit || WALL_STEP;
+  const draw = () => {
+    const words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const rows = withImg.filter((c) => (src.value === '' ? picked.includes(c.id) : src.value === '*' || c.src === src.value)
+      && (!state.value || c.state === state.value)
+      && words.every((w) => [c.name, c.county, c.state, c.src].join(' ').toLowerCase().includes(w)));
+    const show = src.value === '' ? WALL_MAX : limit;
+    body.replaceChildren(
+      rows.length ? h('div', { class: 'cam-wall' }, rows.slice(0, show).map((c) => h('figure', { class: 'cam', title: c.name, onclick: () => camModal(c) },
+        h('img', { src: c.img + '?t=' + Math.floor(Date.now() / 60000), alt: c.name, loading: 'lazy',
+          onerror: (e) => { e.target.replaceWith(h('div', { class: 'cam-off' }, 'No image')); } }),
+        h('figcaption', {}, c.name, h('span', { class: 'muted' }, ' · ', c.src)))))
+        : h('div', { class: 'empty' }, withImg.length ? 'No cameras match.'
+          : 'No cameras yet. Add any snapshot-image URL in Manage cameras, or turn on camera sources in Admin → Situation Awareness.'),
+      rows.length ? h('div', { class: 'cam-more muted' }, `Showing ${Math.min(show, rows.length)} of ${rows.length}`,
+        rows.length > show ? h('button', { class: 'small', onclick: () => { limit += WALL_STEP; S.wallLimit = limit; draw(); } }, 'Show more') : null) : '');
+  };
+  const changed = () => {
+    limit = S.wallLimit = WALL_STEP;
+    store('taciss-wall-filter', JSON.stringify({ src: src.value, state: state.value }));
+    draw();
+  };
+  src.onchange = changed; state.onchange = changed; q.oninput = () => { limit = S.wallLimit = WALL_STEP; draw(); };
+  draw();
+  setTimeout(() => { if (q.value) draw(); });  // render() puts typed text back after this returns
+  return h('div', { class: 'card' }, h('h3', {}, '📷 Camera wall',
+    h('span', { class: 'right btn-row' },
+      withImg.length ? h('button', { class: 'small', onclick: () => pickWall(withImg, picked) }, 'Choose cameras') : null,
+      canDo('cameras', 'create') ? h('a', { class: 'btn small', href: '#/cameras' }, 'Manage cameras') : null)),
+  withImg.length ? h('div', { class: 'cam-filter' }, src, state, q) : null, body, feed && feed.error ? feedNote(feed) : null);
+}
+
 function pickWall(cams, current) {
-  const pl = pickList('wall', cams.filter((c) => c.img).map((c, i) => ({ id: i, label: c.name, sub: c.src })),
-    cams.filter((c) => c.img).map((c, i) => (!current || current.includes(c.id) ? i : -1)).filter((i) => i >= 0));
-  const withImg = cams.filter((c) => c.img);
-  const close = modal('Choose cameras for the wall (up to 12)', [pl], [
-    h('button', { onclick: () => { store('taciss-wall', 'null'); close(); render(); } }, 'Show all'),
-    h('button', { class: 'primary', onclick: () => { store('taciss-wall', JSON.stringify(pickValue(pl).map((i) => withImg[i].id))); close(); render(); } }, 'Save'),
+  const pl = pickList('wall', cams.map((c, i) => ({ id: i, label: c.name, sub: [c.src, c.state].filter(Boolean).join(', ') })),
+    cams.map((c, i) => (current && current.includes(c.id) ? i : -1)).filter((i) => i >= 0));
+  const save = (ids) => { store('taciss-wall', JSON.stringify(ids)); store('taciss-wall-filter', '{}'); close(); render(); };
+  const close = modal(`Choose your cameras (up to ${WALL_MAX})`, [pl], [
+    h('button', { onclick: () => save(null) }, 'Clear my choices'),
+    h('button', { class: 'primary', onclick: () => {
+      const ids = pickValue(pl).map((i) => cams[i].id);
+      if (ids.length > WALL_MAX) return toast(`Pick up to ${WALL_MAX}. You have ${ids.length}.`, true);
+      save(ids.length ? ids : null);
+    } }, 'Save'),
   ]);
 }
 

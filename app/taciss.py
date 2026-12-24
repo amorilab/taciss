@@ -34,6 +34,7 @@ import threading
 import time
 import traceback
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.error
@@ -292,6 +293,9 @@ SETTINGS_DEFAULTS = {
     "feeds_bbox": "34.9,-90.4,36.7,-81.6",  # S,W,N,E box for Spotter Network reports (default: Tennessee)
     "lsr_hours": "24",
     "windy_api_key": "",            # free key from api.windy.com -> weather webcams
+    "cams_nps": "1",                # National Park Service cameras in the Smokies
+    "cams_usgs": "1",               # USGS river cameras in and near feeds_bbox
+    "cams_ky": "1",                 # Kentucky traffic cameras in and near feeds_bbox
     "tdot_api_key": "",             # TDOT SmartWay open-data key (request from TDOT) -> traffic cameras
     "nws_report_email": "",         # where "Report to NWS" e-mails go (your NWS office's spotter report address)
     "nws_report_links": "NWS Nashville – report severe weather|https://www.weather.gov/ohx/ReportSevereWeather\n"
@@ -1225,7 +1229,68 @@ class FeedService:
         return {"regions": res["data"] or [], "updated": res["updated"], "error": res["error"],
                 "source": "IODA, Georgia Tech Internet Intelligence Lab"}
 
-    # -- cameras: our own list + Windy webcams + TDOT SmartWay --
+    # -- cameras: our own list + parks, USGS rivers, Kentucky traffic (no key) + Windy, TDOT (key) --
+    # Alabama's ALGO feed is left out on purpose: its terms prohibit storing or passing on images without ALDOT's OK.
+    NPS_CAMS = (("grsm", "Look Rock, Great Smoky Mountains", 35.6334, -83.9415, "Blount", "TN"),
+                ("grcd", "Kuwohi (Clingmans Dome), Great Smoky Mountains", 35.5629, -83.4984, "Swain", "NC"),
+                ("grpk", "Purchase Knob, Great Smoky Mountains", 35.5871, -83.0659, "Haywood", "NC"))
+    KY_CAMS = ("https://services2.arcgis.com/CcI36Pduqd0OR4W9/arcgis/rest/services/"
+               "trafficCamerasCur_Prd/FeatureServer/0/query?")
+    CAM_ID = re.compile(r"[a-z]{2}-[\w.\-]{1,80}", re.A)
+
+    @staticmethod
+    def cam_area(s):
+        """feeds_bbox plus about 20 miles, so cameras just over the state line are included."""
+        south, west, north, east = (float(x) for x in s["feeds_bbox"].split(","))
+        return south - 0.3, west - 0.3, north + 0.3, east + 0.3
+
+    def _nps(self, s):
+        south, west, north, east = self.cam_area(s)
+        return [{"id": f"np-{code}", "name": name, "kind": "weather", "lat": lat, "lon": lon, "county": county,
+                 "state": st, "src": "National Park Service", "page": f"https://www.nps.gov/AirWebCams/{code}",
+                 "image": f"https://www.nps.gov/featurecontent/ard/webcams/images/{code}.jpg"}
+                for code, name, lat, lon, county, st in self.NPS_CAMS
+                if south <= lat <= north and west <= lon <= east]
+
+    def _usgs(self, s):
+        south, west, north, east = self.cam_area(s)
+        # cameras that stopped sending days ago would show an old river level as if it were current
+        oldest = (datetime.now(timezone.utc) - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%S")
+        out = []
+        for c in self.get("https://api.waterdata.usgs.gov/nims/v0/cameras"):
+            try:
+                cid, lat, lon = str(c["camId"]), float(c["lat"]), float(c["lng"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if (c.get("hideCam") or not self.CAM_ID.fullmatch("ug-" + cid) or not (south <= lat <= north and west <= lon <= east)
+                    or str(c.get("newestImageDT") or "") < oldest):
+                continue
+            site = str(c.get("nwisId") or "")
+            out.append({"id": f"ug-{cid}", "name": c.get("camName") or cid, "kind": "river", "lat": lat, "lon": lon,
+                        "county": "", "state": c.get("stateAbrv") or "", "src": "USGS river camera",
+                        "page": f"https://waterdata.usgs.gov/monitoring-location/USGS-{site}/" if site.isdigit() else "https://apps.usgs.gov/hivis/",
+                        "image": f"https://usgs-nims-images.s3.amazonaws.com/720/{cid}/{cid}_newest.jpg"})
+        return out
+
+    def _kentucky(self, s):
+        south, west, north, east = self.cam_area(s)
+        data = self.get(self.KY_CAMS + urlencode({
+            "where": "1=1", "geometry": f"{west},{south},{east},{north}", "geometryType": "esriGeometryEnvelope",
+            "inSR": 4326, "spatialRel": "esriSpatialRelIntersects", "returnGeometry": "false", "f": "json",
+            "outFields": "id,status,description,county,snapshot,latitude,longitude"}))
+        if "features" not in data:  # ArcGIS reports errors with HTTP 200
+            raise ApiError(502, "Kentucky's camera list is unavailable.")
+        out = []
+        for a in (f.get("attributes") or {} for f in data["features"]):
+            img = re.sub(r"^http:", "https:", str(a.get("snapshot") or ""))
+            if (str(a.get("status") or "").lower() == "offline" or a.get("id") is None
+                    or urlparse(img).hostname not in ("www.trimarc.org", "pws.trafficwise.org")):
+                continue
+            out.append({"id": f"ky-{a['id']}", "name": a.get("description") or "Kentucky camera", "kind": "traffic",
+                        "lat": a.get("latitude"), "lon": a.get("longitude"), "county": a.get("county") or "", "state": "KY",
+                        "src": "Kentucky traffic (KYTC)", "page": "https://goky.ky.gov/", "image": img})
+        return out
+
     def cameras(self, con):
         s = self.settings()
         cams, errors = [], []
@@ -1233,16 +1298,19 @@ class FeedService:
             cams.append({"id": f"db-{r['id']}", "name": r["name"], "kind": r["kind"] or "other", "lat": r["lat"],
                          "lon": r["lon"], "county": r["county"], "page": r["page_url"], "src": "TACISS",
                          "image": r["image_url"], "record_id": r["id"]})
-        if s.get("windy_api_key"):
-            res = self.cached("windy", 480, lambda: self._windy(s))
-            cams += res["data"] or []
-            if res["error"]:
-                errors.append("Windy: " + res["error"])
-        if s.get("tdot_api_key"):
-            res = self.cached("tdot", 600, lambda: self._tdot(s))
-            cams += res["data"] or []
-            if res["error"]:
-                errors.append("TDOT SmartWay: " + res["error"])
+        jobs = [(label, key, ttl, fn) for on, label, key, ttl, fn in (
+            (s.get("cams_nps") == "1", "National Park Service", "cams-nps", 3600, self._nps),
+            (s.get("tdot_api_key"), "TDOT SmartWay", "tdot", 600, self._tdot),
+            (s.get("cams_usgs") == "1", "USGS", "cams-usgs", 1800, self._usgs),
+            (s.get("cams_ky") == "1", "Kentucky", "cams-ky", 900, self._kentucky),
+            (s.get("windy_api_key"), "Windy", "windy", 480, self._windy)) if on]
+        if jobs:  # side by side, so one slow site doesn't hold up the rest
+            with ThreadPoolExecutor(len(jobs)) as pool:
+                done = list(pool.map(lambda j: self.cached(j[1], j[2], lambda: j[3](s)), jobs))
+            for (label, *_), res in zip(jobs, done):
+                cams += [dict(c) for c in res["data"] or []]  # copies: the cached list must keep its image addresses
+                if res["error"]:
+                    errors.append(f"{label}: {res['error']}")
         with self.lock:
             for c in cams:
                 if c.get("image") and str(c["image"]).startswith(("http://", "https://")):
@@ -1296,12 +1364,26 @@ class FeedService:
             if not isinstance(c, dict) or str(pick(c, "active", "enabled") or "true").lower() == "false":
                 continue
             out.append({"id": f"td-{pick(c, 'id', 'cameraid') or len(out)}", "kind": "traffic", "src": "TDOT SmartWay",
-                        "name": pick(c, "title", "name", "description", "location") or "TDOT camera",
+                        "name": pick(c, "title", "name", "description", "location") or "TDOT camera", "state": "TN",
                         "lat": pick(c, "lat", "latitude"), "lon": pick(c, "lng", "lon", "longitude"),
                         "county": pick(c, "county", "jurisdiction", "route") or "",
                         "page": pick(c, "httpsvideourl", "httpvideourl", "videourl", contains=("video", "stream")) or "https://smartway.tn.gov/",
                         "image": pick(c, "thumbnailurl", "imageurl", "snapshoturl", contains=("thumb", "image", "snapshot"))})
         return out
+
+    def _snapshot(self, url):
+        """One quick second try: some camera sites stall now and then, or are caught halfway through replacing a picture."""
+        for last, timeout in ((False, 5), (True, 12)):
+            try:
+                ctype, body = self.get(url, {"Accept": "image/*"}, raw=True, timeout=timeout, limit=4 * 1024 * 1024)
+            except urllib.error.HTTPError:
+                raise
+            except OSError:  # timeouts and dropped connections
+                if last:
+                    raise
+                continue
+            if last or not body.startswith(b"\xff\xd8") or b"\xff\xd9" in body[-2048:]:
+                return ctype, body
 
     def camera_image(self, cid):
         with self.lock:
@@ -1312,7 +1394,7 @@ class FeedService:
         if hit and time.time() - hit[0] < 45:
             return hit[1], hit[2]
         try:
-            ctype, body = self.get(url, {"Accept": "image/*"}, raw=True, timeout=12, limit=4 * 1024 * 1024)
+            ctype, body = self._snapshot(url)
         except Exception:
             if hit:
                 return hit[1], hit[2]
@@ -4678,7 +4760,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(FEEDS.internet())
         if sub == "cameras":
             return self.send_json(FEEDS.cameras(self.con))
-        if sub == "cam" and len(rest) == 2 and re.fullmatch(r"[a-z]{2}-[\w.\-]{1,80}", rest[1]):
+        if sub == "cam" and len(rest) == 2 and FEEDS.CAM_ID.fullmatch(rest[1]):
             ctype, body = FEEDS.camera_image(rest[1])
             self.send_response(200)
             self.send_header("Content-Type", ctype)
@@ -5026,7 +5108,7 @@ class Handler(BaseHTTPRequestHandler):
                 v = ",".join(c for c in re.split(r"[\s,]+", v.upper()) if c)
                 if v and not re.fullmatch(r"[A-Z0-9-]{2,10}(,[A-Z0-9-]{2,10})*", v):
                     raise ApiError(400, "meshcore_regions must be area codes like BNA,TYS,CHA.")
-            if k in ("signup_enabled", "callsign_lookup", "feeds_enabled", "mesh_enabled", "mesh_discoverable", "aprs_enabled", "aprs_tx_enabled",
+            if k in ("signup_enabled", "callsign_lookup", "feeds_enabled", "cams_nps", "cams_usgs", "cams_ky", "mesh_enabled", "mesh_discoverable", "aprs_enabled", "aprs_tx_enabled",
                      "meshcore_enabled") and v not in ("0", "1"):
                 raise ApiError(400, f"{k} must be 0 or 1.")
             if k == "seoc_level" and v not in SEOC_LEVELS:

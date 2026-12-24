@@ -254,7 +254,12 @@ The **Situation Awareness** tab puts the whole picture on one screen. **⛶ Full
 | Power outages by county | ORNL ODIN (participating utilities only), plus links to utility outage maps | No |
 | Internet connectivity | IODA (Georgia Tech): BGP, active probing, telescope signals | No |
 | Weather cameras | Any camera you add in **Manage cameras** (snapshot image URL), plus Windy.com webcams | Windy: free key from api.windy.com |
+| Park cameras | National Park Service: Look Rock, Kuwohi and Purchase Knob in the Smokies | No |
+| River cameras | USGS cameras in and near `feeds_bbox` that have sent a picture in the last 3 days | No |
+| Kentucky traffic cameras | Kentucky Transportation Cabinet, in and near `feeds_bbox` | No |
 | TDOT SmartWay traffic cameras | TDOT open-data API | Yes: request one from TDOT Traffic Operations |
+
+**Camera wall:** filter by source or state, or search for a road, river or county. **Choose cameras** saves up to 24 of your own picks in that browser. Each source can be turned off in **Admin → Situation Awareness**. "Near" means within about 20 miles of the `feeds_bbox` area. Alabama's ALGO Traffic cameras aren't included because its terms prohibit storing or passing on images without ALDOT's permission.
 
 Put API keys in **Admin → Situation Awareness**. They are never sent back to browsers or written to the audit log.
 
@@ -264,7 +269,7 @@ Put API keys in **Admin → Situation Awareness**. They are never sent back to b
 
 There's no open API for third parties to post reports to the NWS or Spotter Network. mPING accepts reports only with a token that OU grants, and Spotter Network uses each spotter's private application ID, so TACISS hands the report off instead of posting it silently. Reports the NWS accepts come back onto this page as Local Storm Reports.
 
-Other settings: `lsr_hours` (how far back storm reports go), `feeds_bbox` (the area for Spotter Network reports) and `outage_links`. The storm-report and outage feeds cover the states in `wx_states`.
+Other settings: `lsr_hours` (how far back storm reports go), `feeds_bbox` (the area for Spotter Network reports and nearby cameras) and `outage_links`. The storm-report and outage feeds cover the states in `wx_states`.
 
 ## TACISS Mesh: linking TACISS nodes (Raspberry Pi kits, EOCs)
 
