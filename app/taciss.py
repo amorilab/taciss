@@ -19,6 +19,7 @@ import getpass
 import gzip
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import math
@@ -248,6 +249,27 @@ ENTITIES = {
             F("notes", "Notes", "textarea"),
         ],
     },
+    # Deployment board: positions on an incident's map and who is assigned to each.
+    # Placed by server admins, and by program admins on incidents assigned to their program.
+    "positions": {
+        "label": "Deployment", "singular": "Position", "public": False,
+        "create": "admin", "edit": "owner", "delete": "owner",
+        "program_admin_create": True,
+        "fields": [
+            F("incident_id", "Incident", "ref", required=True, ref="incidents", list=True),
+            F("name", "Position name", required=True, list=True),
+            F("kind", "Type", choices=["command_post", "net_control", "staging", "checkpoint", "observation", "traffic_control",
+                                       "shelter", "medical", "search_area", "supply", "repeater", "other"], list=True, default="checkpoint"),
+            F("status", "Status", choices=["planned", "en_route", "on_station", "closed"], list=True, default="planned"),
+            F("location", "Address / landmark", list=True),
+            F("lat", "Latitude", "real"), F("lon", "Longitude", "real"),
+            F("people", "Assigned people", "people"),
+            F("teams", "Assigned teams", "refs", ref="resources"),
+            F("radio", "Radio channel / frequency"),
+            F("report_time", "Report time"),
+            F("notes", "Instructions", "textarea"),
+        ],
+    },
     "cameras": {
         "label": "Cameras", "singular": "Camera", "public": False,
         "create": "operator", "edit": "owner", "delete": "owner",
@@ -308,6 +330,9 @@ SETTINGS_DEFAULTS = {
                     "Middle TN Electric|https://www.mtemc.com/outages\n"
                     "Cumberland EMC|https://www.cemc.org/outage-map\n"
                     "IODA – Tennessee internet|https://ioda.inetintel.cc.gatech.edu/region/4446",
+    # Live audio (e.g. the TAC System): a direct MP3/AAC stream, relayed to signed-in users who press Listen
+    "audio_name": "TAC System",
+    "audio_url": "",                # e.g. http://icecast.example.org:8000/tacs.mp3
     # Mesh: sync with other TACISS nodes (Pis, EOCs) over LAN, AREDN, Tailscale/WireGuard or internet
     "mesh_enabled": "1",
     "mesh_node_name": "",           # how this node is shown to others (blank = computer name)
@@ -340,7 +365,8 @@ SEOC_LEVELS = ["normal", "monitoring", "partial", "full"]
 SETTINGS_OPERATOR_KEYS = {"seoc_level", "banner"}
 
 SQL_TYPES = {"text": "TEXT", "textarea": "TEXT", "real": "REAL", "int": "INTEGER", "ref": "INTEGER",
-             "refs": "TEXT"}  # refs = JSON list of ids, e.g. "[1,4]"
+             "refs": "TEXT",      # JSON list of ids, e.g. "[1,4]"
+             "people": "TEXT"}    # JSON list of {"label": "KD4ABC Jane", "user": "kd4abc"}; no "user" = typed in by hand
 MEMBER_KINDS = ("programs", "agencies")  # what a user can be a member of
 
 
@@ -352,12 +378,27 @@ def parse_refs(v):
         return []
 
 
+def parse_people(v):
+    try:
+        out = json.loads(v) if isinstance(v, str) and v else (v or [])
+    except ValueError:
+        return []
+    return [p for p in out if isinstance(p, dict) and p.get("label")] if isinstance(out, list) else []
+
+
+def person_label(u):
+    """'KD4ABC Jane Doe' for a user row."""
+    return " ".join(x for x in (u["callsign"], u["display_name"] or (None if u["callsign"] else u["username"])) if x)[:100]
+
+
 def out_row(entity, row):
-    """DB row -> API dict (refs columns become real lists)."""
+    """DB row -> API dict (refs and people columns become real lists)."""
     d = dict(row)
     for f in ENTITIES[entity]["fields"]:
         if f["type"] == "refs":
             d[f["name"]] = parse_refs(d.get(f["name"]))
+        elif f["type"] == "people":
+            d[f["name"]] = parse_people(d.get(f["name"]))
     return d
 
 
@@ -514,6 +555,8 @@ def init_db():
             con.execute("ALTER TABLE users ADD COLUMN pending INTEGER NOT NULL DEFAULT 0")
         if "signup_note" not in user_cols:
             con.execute("ALTER TABLE users ADD COLUMN signup_note TEXT")
+        if "email" not in user_cols:
+            con.execute("ALTER TABLE users ADD COLUMN email TEXT")  # only ever shown to server admins
         # which programs / served agencies each user belongs to (drives restricted-incident access)
         con.execute("""CREATE TABLE IF NOT EXISTS memberships (
             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -595,6 +638,16 @@ class LoginLimiter:
 LIMITER = LoginLimiter()
 SIGNUP_LIMITER = LoginLimiter(limit=20, window=3600)  # account requests per IP (an EOC may share one address)
 MAX_PENDING_SIGNUPS = 200
+EMAIL_RE = re.compile(r"[^\s@<>\"',;:()]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}")
+
+
+def clean_email(v, required=False):
+    v = str(v or "").strip()
+    if not v and not required:
+        return None
+    if len(v) > 200 or ".." in v or not EMAIL_RE.fullmatch(v):
+        raise ApiError(400, "Enter a valid email address, such as name@example.com.")
+    return v
 
 
 # --------------------------------------------------------------------------
@@ -2176,6 +2229,95 @@ def codecs_decoder():
 MESHCORE = MeshcoreService()
 
 
+class AudioRelay:
+    """Live audio from one MP3/AAC stream (Icecast, Shoutcast...) to everyone listening. TACISS holds a single
+    connection to the source, and only while someone listens. Browsers get it from TACISS itself, so it works for
+    people on the LAN without internet, and http:// sources work on an https:// site."""
+    TYPES = ("audio/mpeg", "audio/mp3", "audio/aac", "audio/aacp", "audio/x-aac", "audio/mp4a-latm")
+    MAX_LISTENERS = 100
+    CHUNK = 2048
+    HEAD_START = 32 * 1024  # browsers wait for about this much before they play, 8 s or more of a low-bitrate stream
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.listeners = set()
+        self.source = None      # open upstream response
+        self.ctype = None
+        self.recent = b""       # a new listener starts with this, so sound comes on right away
+
+    def join(self, url):
+        """Returns (queue, content type). The queue gives bytes, then None when the source stops."""
+        q = queue.Queue(maxsize=64)
+        with self.lock:
+            if len(self.listeners) >= self.MAX_LISTENERS:
+                raise ApiError(503, "Too many people are listening right now. Try again later.")
+            if self.source is None:
+                self.source, self.ctype = self._open(url)
+                self.recent = b""
+                threading.Thread(target=self._pump, args=(self.source,), daemon=True).start()
+            if self.recent:
+                q.put_nowait(self.recent)
+            self.listeners.add(q)
+            return q, self.ctype
+
+    def leave(self, q):
+        with self.lock:
+            self.listeners.discard(q)
+
+    def reset(self):
+        """The address changed: drop everyone, and connect to the new one when someone presses Listen."""
+        with self.lock:
+            self._end()
+
+    def _end(self):
+        self.source = None  # the pump sees this and closes its connection
+        for q in self.listeners:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass  # too far behind: its request ends on the timeout
+        self.listeners.clear()
+
+    def _open(self, url):
+        req = urllib.request.Request(url, headers={"User-Agent": f"TACISS/{VERSION}", "Accept": "audio/*"})
+        try:
+            r = urllib.request.urlopen(req, timeout=8)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            sys.stderr.write(f"{now_iso()} audio: {e}\n")
+            raise ApiError(502, "The audio stream is off the air or can't be reached.")
+        ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype not in self.TYPES:
+            r.close()
+            raise ApiError(502, f"The audio address doesn't lead to an MP3 or AAC stream (it sent {ctype or 'no type'}).")
+        return r, ctype
+
+    def _pump(self, src):
+        try:
+            while not SHUTDOWN.is_set():
+                data = src.read1(self.CHUNK)
+                with self.lock:
+                    if self.source is not src:
+                        return
+                    if not data or not self.listeners:
+                        return self._end()
+                    self.recent = (self.recent + data)[-self.HEAD_START:]
+                    for q in self.listeners:
+                        try:
+                            q.put_nowait(data)
+                        except queue.Full:
+                            pass  # slow connection: skip ahead rather than fall behind
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            sys.stderr.write(f"{now_iso()} audio: source dropped: {e}\n")
+            with self.lock:
+                if self.source is src:
+                    self._end()
+        finally:
+            src.close()
+
+
+AUDIO = AudioRelay()
+
+
 def clean_record(entity, data, partial):
     if not isinstance(data, dict):
         raise ApiError(400, "Expected a JSON object.")
@@ -2205,6 +2347,18 @@ def clean_record(entity, data, partial):
             if ids is None or len(ids) > 200:
                 raise ApiError(400, f"{f['label']} must be a list of ids.")
             out[n] = json.dumps(ids)
+            continue
+        if f["type"] == "people":
+            if v is None:
+                v = []
+            if not isinstance(v, list) or len(v) > 100 or not all(isinstance(p, dict) for p in v):
+                raise ApiError(400, f"{f['label']} must be a list of people.")
+            people = []
+            for p in v:
+                label, user = str(p.get("label") or "").strip()[:100], str(p.get("user") or "").strip()[:120]
+                if label or user:
+                    people.append(dict({"label": label or user}, **({"user": user} if user else {})))
+            out[n] = json.dumps(people)
             continue
         if v is None or (isinstance(v, str) and v.strip() == ""):
             if f["required"]:
@@ -2247,7 +2401,7 @@ def clean_record(entity, data, partial):
 #    Encryption comes from the link: Tailscale/WireGuard or HTTPS.
 # --------------------------------------------------------------------------
 MESH_ENTITIES = ["programs", "agencies", "incidents", "activity", "checkins", "reports",
-                 "resources", "cameras", "messages"]  # parents before children
+                 "resources", "positions", "cameras", "messages"]  # parents before children
 MESH_LINKS = {
     "lan": "Local network (LAN / Wi-Fi)",
     "aredn": "AREDN ham mesh (signed, not encrypted - Part 97)",
@@ -2390,6 +2544,8 @@ def mesh_payload(con, entity, row):
             v = mesh_uid_of(con, f["ref"], v)
         elif f["type"] == "refs":
             v = [u for u in (mesh_uid_of(con, f["ref"], i) for i in parse_refs(v)) if u]
+        elif f["type"] == "people":
+            v = [dict(p, **({"user": mesh_qualify(p["user"])} if p.get("user") else {})) for p in parse_people(v)]
         elif entity == "messages" and n == "channel":
             iid = incident_channel(v)
             if iid is not None:
@@ -2573,6 +2729,8 @@ def mesh_localize(con, entity, data):
                     raise MeshPending(u)
                 ids.append(lid)
             d[n] = ids
+        elif f["type"] == "people":
+            d[n] = [dict(p, user=mesh_unqualify(p["user"])) if p.get("user") else p for p in parse_people(v)]
     if entity == "messages":
         ch = str(d.get("channel") or "")
         if ch.startswith("incident:"):
@@ -3476,10 +3634,11 @@ def build_debrief(con, inc, user, settings):
     reports = q("SELECT * FROM reports WHERE incident_id = ? ORDER BY created_at, id", iid)
     checkins = q("SELECT * FROM checkins WHERE incident_id = ? ORDER BY created_at, id", iid)
     resources = q("SELECT * FROM resources WHERE incident_id = ? ORDER BY name", iid)
+    positions = q("SELECT * FROM positions WHERE incident_id = ? ORDER BY name", iid)
     chat = q("SELECT * FROM messages WHERE channel = ? ORDER BY created_at, id", f"incident-{iid}")
     related = {"incidents": [iid], "activity": [r["id"] for r in log], "reports": [r["id"] for r in reports],
                "checkins": [r["id"] for r in checkins], "resources": [r["id"] for r in resources],
-               "messages": [r["id"] for r in chat]}
+               "positions": [r["id"] for r in positions], "messages": [r["id"] for r in chat]}
     history = []
     for ent, ids in related.items():
         for i in range(0, len(ids), 500):
@@ -3537,7 +3696,7 @@ def build_debrief(con, inc, user, settings):
         sum(1 for c in checkins if c.get("checked_out_at")) + sum(1 for h in history if h["action"] != "create")
     for name, count in (("1. Incident details", ""), ("2. People involved", ""), ("3. Timeline", _count(n_events, "event")),
                         ("4. Activity log", _count(len(log), "entry", "entries")), ("5. Reports", _count(len(reports), "report")),
-                        ("6. Net check-ins", _count(len(checkins), "check-in")), ("7. Resources", f"{len(resources)} assigned"),
+                        ("6. Net check-ins", _count(len(checkins), "check-in")), ("7. Resources and deployment", f"{len(resources)} assigned, " + _count(len(positions), "position")),
                         ("8. Incident chat", _count(len(chat), "message")), ("9. Change history", _count(len(history), "change")),
                         ("10. Debrief worksheet", "to fill in at the debrief")):
         doc.ensure(14)
@@ -3547,7 +3706,7 @@ def build_debrief(con, inc, user, settings):
             doc.text(doc.M + 230, doc.y, count, "R", 10, MUTED_INK)
     doc.space(14)
     doc.para(f"This packet contains everything recorded in {site} for this incident as of {_ts(generated)}: its "
-             "details, log, reports, check-ins, resources, chat and change history. It was generated by "
+             "details, log, reports, check-ins, resources, deployment, chat and change history. It was generated by "
              f"{who(user['username'])}. All times are UTC unless a field says otherwise.", "I", 8.5, color=MUTED_INK)
 
     # ---- 1. details
@@ -3585,7 +3744,7 @@ def build_debrief(con, inc, user, settings):
     doc.heading("2. People involved")
     tally = {}
     for src, recs in (("incident", [inc]), ("log", log), ("reports", reports), ("check-ins", checkins),
-                      ("resources", resources), ("chat", chat)):
+                      ("resources", resources), ("deployment", positions), ("chat", chat)):
         for r in recs:
             for k in ("created_by", "updated_by"):
                 if r.get(k):
@@ -3654,10 +3813,19 @@ def build_debrief(con, inc, user, settings):
                 c.get("notes")] for c in checkins])
 
     # ---- 7. resources
-    doc.heading("7. Resources", "still assigned to this incident")
+    doc.heading("7. Resources and deployment", "resources still assigned to this incident")
     doc.table([("Resource", .22), ("Type", .12), ("Status", .12), ("Location", .18), ("Contact", .16), ("Notes", .2)],
               [[r.get("name"), _nice(r.get("kind")), _nice(r.get("status")), r.get("location"), r.get("contact"),
                 r.get("notes")] for r in resources])
+    if positions:
+        team_names = {r["id"]: r["name"] for r in q("SELECT id, name FROM resources")}
+        doc.subheading("Deployment positions")
+        doc.table([("Position", .18), ("Type", .12), ("Status", .1), ("Location", .18), ("Assigned", .24), ("Radio", .18)],
+                  [[p["name"], _nice(p.get("kind")), _nice(p.get("status")),
+                    p.get("location") or (f"{p['lat']:.5f}, {p['lon']:.5f}" if p.get("lat") is not None and p.get("lon") is not None else None),
+                    ", ".join([x["label"] for x in parse_people(p.get("people"))] +
+                              [team_names[i] for i in parse_refs(p.get("teams")) if i in team_names]) or "-",
+                    p.get("radio")] for p in positions])
 
     # ---- 8. chat
     doc.heading("8. Incident chat", f"#incident-{iid}, " + _count(len(chat), "message"))
@@ -4107,6 +4275,19 @@ class Handler(BaseHTTPRequestHandler):
                     missing = [i for i in ids if i not in found]
                     if missing:
                         raise ApiError(400, f"{f['label']}: #{missing[0]} does not exist.")
+                    if hidden and f["ref"] == "resources" and any(
+                            r[0] in hidden for r in self.con.execute(
+                                f"SELECT incident_id FROM resources WHERE id IN ({','.join('?' * len(ids))})", ids)):
+                        raise ApiError(400, f"{f['label']}: not available.")
+            elif f["type"] == "people":
+                people = parse_people(v)
+                for p in people:
+                    if p.get("user") and "@" not in p["user"]:  # name@node = a user of a linked TACISS node
+                        row = self.con.execute("SELECT * FROM users WHERE username = ? AND pending = 0", (p["user"],)).fetchone()
+                        if not row:
+                            raise ApiError(400, f"{f['label']}: no user named {p['user']}.")
+                        p.update(user=row["username"], label=person_label(row))
+                rec[f["name"]] = json.dumps(people)
         if entity == "messages" and incident_channel(rec.get("channel")) in hidden:
             raise ApiError(404, "Channel not found.")
 
@@ -4184,6 +4365,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_settings(method)
         if head == "stream":
             return self.api_stream()
+        if head == "audio" and method == "GET" and len(parts) == 1:
+            return self.api_audio()
         if head == "users":
             return self.api_users(method, parts[1:])
         if head == "members":
@@ -4215,8 +4398,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.con.execute("SELECT COUNT(*) FROM users WHERE pending = 1").fetchone()[0]
 
     def admin_user_out(self, u):
-        """user_out plus the sign-up request details, for the admin's user list."""
-        return dict(self.user_out(u), pending=bool(u["pending"]), signup_note=u["signup_note"] or "")
+        """user_out plus email and the sign-up request details, for the admin's user list."""
+        return dict(self.user_out(u), pending=bool(u["pending"]), signup_note=u["signup_note"] or "", email=u["email"] or "")
 
     def user_out(self, u):
         """public_user plus the programs / served agencies the user belongs to."""
@@ -4346,6 +4529,7 @@ class Handler(BaseHTTPRequestHandler):
         name = str(body.get("display_name") or "").strip()[:100]
         if not name:
             raise ApiError(400, "Enter your name so the admin knows who you are.")
+        email = clean_email(body.get("email"), required=True)
         check_password_policy(body.get("password"))
         SIGNUP_LIMITER.fail(ip)
         if not self.con.execute("SELECT 1 FROM users").fetchone():
@@ -4360,10 +4544,10 @@ class Handler(BaseHTTPRequestHandler):
             if used:
                 raise sqlite3.IntegrityError
             cur = self.con.execute(
-                "INSERT INTO users(username, display_name, callsign, role, password_hash, created_at, active, pending, signup_note) "
-                "VALUES (?,?,?,'viewer',?,?,0,1,?)",
+                "INSERT INTO users(username, display_name, callsign, role, password_hash, created_at, active, pending, signup_note, email) "
+                "VALUES (?,?,?,'viewer',?,?,0,1,?,?)",
                 (username, name, str(body.get("callsign") or "").strip().upper()[:20], hash_password(body["password"]),
-                 now_iso(), str(body.get("note") or "").strip()[:500]))
+                 now_iso(), str(body.get("note") or "").strip()[:500], email))
         except sqlite3.IntegrityError:
             raise ApiError(409, "That username isn't available. Choose another one.")
         self.audit("signup_request", "users", cur.lastrowid, username)
@@ -5042,6 +5226,10 @@ class Handler(BaseHTTPRequestHandler):
     # ---- settings ---------------------------------------------------------
     def get_settings(self):
         s = {r["key"]: r["value"] for r in self.con.execute("SELECT key, value FROM settings")}
+        u = self.current_user()
+        s["audio_live"] = bool(s.get("audio_url"))
+        if not u or u["role"] != "admin":  # the address can hold a stream password; players use /api/audio
+            s["audio_url"] = ""
         for k in SECRET_SETTINGS:  # API keys stay on the server
             s[k] = SECRET_MASK if s.get(k) else ""
         return s
@@ -5099,6 +5287,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(400, "The embedded MeshCore view must be an https:// address.")
                 if k == "meshcore_analyzer_url":
                     v = v.rstrip("/")
+            if k == "audio_url" and v:
+                u_ = urlparse(v)
+                if u_.scheme not in ("http", "https") or not u_.hostname or re.search(r"\s", v):
+                    raise ApiError(400, "The stream address must start with http:// or https://")
+                if re.search(r"\.(m3u8?|pls|xspf)$", u_.path, re.I):
+                    raise ApiError(400, "That's a playlist. Open it in a text editor and use the stream address inside it.")
+            if k == "audio_name":
+                v = v[:40]
             if k == "meshcore_channels":
                 names = [c.strip() for c in v.split(",") if c.strip()]
                 if len(names) > 50 or any(len(c) > 40 or not re.fullmatch(r"#?[\w .:+/-]+", c) for c in names):
@@ -5144,6 +5340,8 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=WX.poll, daemon=True).start()  # refresh alerts for the new area now
         if any(c.startswith(("wx_states=", "feeds_", "lsr_", "windy_", "tdot_")) for c in changed):
             FEEDS.flush()
+        if any(c.startswith("audio_url=") for c in changed):
+            AUDIO.reset()
         self.send_json(self.get_settings())
 
     # ---- users ------------------------------------------------------------
@@ -5163,10 +5361,10 @@ class Handler(BaseHTTPRequestHandler):
             check_password_policy(body.get("password"))
             try:
                 cur = self.con.execute(
-                    "INSERT INTO users(username, display_name, callsign, role, password_hash, created_at) "
-                    "VALUES (?,?,?,?,?,?)",
+                    "INSERT INTO users(username, display_name, callsign, role, password_hash, created_at, email) "
+                    "VALUES (?,?,?,?,?,?,?)",
                     (username, str(body.get("display_name") or "")[:100], str(body.get("callsign") or "").upper()[:20],
-                     role, hash_password(body["password"]), now_iso()))
+                     role, hash_password(body["password"]), now_iso(), clean_email(body.get("email"))))
             except sqlite3.IntegrityError:
                 raise ApiError(409, "That username already exists.")
             for kind in MEMBER_KINDS:
@@ -5198,6 +5396,9 @@ class Handler(BaseHTTPRequestHandler):
                         v = str(body[k] or "")[:100]
                         sets.append(f"{k} = ?")
                         args.append(v.upper() if k == "callsign" else v)
+                if "email" in body:
+                    sets.append("email = ?")
+                    args.append(clean_email(body["email"]))
                 if "role" in body:
                     if body["role"] not in ROLE_RANK:
                         raise ApiError(400, "Invalid role.")
@@ -5238,6 +5439,13 @@ class Handler(BaseHTTPRequestHandler):
                 if uid == me["id"]:
                     raise ApiError(400, "You cannot delete yourself.")
                 self.con.execute("DELETE FROM users WHERE id = ?", (uid,))
+                # keep their name on positions, but not the login: someone else could be given that username later
+                for r in self.con.execute("SELECT id, people FROM positions WHERE people LIKE '%\"user\"%'").fetchall():
+                    people = parse_people(r["people"])
+                    kept = [{"label": p["label"]} if str(p.get("user")).lower() == row["username"].lower() else p for p in people]
+                    if kept != people:
+                        self.con.execute("UPDATE positions SET people = ? WHERE id = ?", (json.dumps(kept), r["id"]))
+                        mesh_stamp(self.con, "positions", r["id"])
                 self.audit("reject" if row["pending"] else "delete", "users", uid, row["username"])
                 self.con.commit()
                 if row["pending"]:
@@ -5255,6 +5463,19 @@ class Handler(BaseHTTPRequestHandler):
         if not base:
             return self.send_json({"call": call.upper()[:20], "found": False})
         self.send_json(callbook_lookup(self.con, base, u["username"]))
+
+    def api_assignable(self, rid):
+        """GET /api/incidents/<id>/people - users who can be given a position on this incident, for those who may
+        place positions. sees = False: the incident is restricted and this user isn't allowed to open it."""
+        u = self.require("viewer")
+        inc = self.incident_row(int(rid)) if rid.isdigit() else None
+        if not inc or inc["id"] in self.hidden_incidents():
+            raise ApiError(404, "Incident not found.")
+        if u["role"] != "admin" and not set(parse_refs(inc["programs"])) & self.access()["program_admin"]:
+            raise ApiError(403, "Only server admins and this incident's program admins can assign people.")
+        rows = self.con.execute("SELECT * FROM users WHERE active = 1 ORDER BY username").fetchall()
+        self.send_json([{"user": r["username"], "label": person_label(r),
+                         "sees": incident_allowed(inc, access_for(self.con, dict(r)))} for r in rows])
 
     def api_debrief(self, rid):
         """GET /api/incidents/<id>/debrief.pdf - the debrief kit for a closed incident."""
@@ -5343,11 +5564,13 @@ class Handler(BaseHTTPRequestHandler):
     def api_entity(self, method, entity, rest, qs):
         if entity == "incidents" and method == "GET" and len(rest) == 2 and rest[1] == "debrief.pdf":
             return self.api_debrief(rest[0])
+        if entity == "incidents" and method == "GET" and len(rest) == 2 and rest[1] == "people":
+            return self.api_assignable(rest[0])
         if entity == "programs" and len(rest) == 2 and rest[1] == "logo":
             return self.api_program_logo(method, rest[0])
         spec = ENTITIES[entity]
         fields = {f["name"] for f in spec["fields"]}
-        refs_fields = {f["name"] for f in spec["fields"] if f["type"] == "refs"}
+        refs_fields = {f["name"] for f in spec["fields"] if f["type"] in ("refs", "people")}
         if method == "GET" and not rest:
             if not self.can_read(spec["public"]):
                 raise ApiError(401, "Sign in required.")
@@ -5497,6 +5720,7 @@ class Handler(BaseHTTPRequestHandler):
     def api_export(self):
         self.require("admin")
         out = {"exported_at": now_iso(), "version": VERSION, "settings": self.get_settings(),
+               # no email addresses, passwords or API keys
                "users": [self.public_user(dict(r)) for r in self.con.execute("SELECT * FROM users")],
                "memberships": [dict(r) for r in self.con.execute("SELECT * FROM memberships")]}
         for name in ENTITIES:
@@ -5512,6 +5736,37 @@ class Handler(BaseHTTPRequestHandler):
         self.security_headers()
         self.end_headers()
         self.wfile.write(body)
+
+    # ---- live audio -------------------------------------------------------
+    def api_audio(self):
+        """GET /api/audio - the live audio stream, for signed-in users who pressed Listen."""
+        self.require("viewer")
+        r = self.con.execute("SELECT value FROM settings WHERE key = 'audio_url'").fetchone()
+        if not r or not r[0]:
+            raise ApiError(404, "No audio stream is set up on this server.")
+        if self.command == "HEAD":
+            raise ApiError(405, "Method not allowed.")
+        self.con.close()
+        self.con = None
+        q, ctype = AUDIO.join(r[0])
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.security_headers()
+            self.end_headers()
+            self.close_connection = True
+            while not SHUTDOWN.is_set():
+                data = q.get(timeout=30)
+                if data is None:
+                    break
+                self.wfile.write(data)
+                self.wfile.flush()
+        except (queue.Empty, OSError):
+            pass
+        finally:
+            AUDIO.leave(q)
 
     # ---- live stream ------------------------------------------------------
     def api_stream(self):

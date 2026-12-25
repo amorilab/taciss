@@ -25,6 +25,9 @@ const ADMIN_SETTINGS = {
     ['windy_api_key', 'Windy.com webcams API key', { type: 'secret', hint: 'Free from api.windy.com' }],
     ['tdot_api_key', 'TDOT SmartWay camera API key', { type: 'secret', hint: 'Request it from TDOT' }],
     ['nws_report_links', 'Report-to-NWS links', { type: 'lines' }], ['outage_links', 'Outage map links', { type: 'lines' }]] },
+  audio: { icon: '🎧', label: 'Live audio', intro: 'A 🎧 card on the dashboard lets signed-in users listen to a radio system. It stays off until someone presses Listen.', fields: [
+    ['audio_name', 'Name on the card', { hint: 'e.g. TAC System' }],
+    ['audio_url', 'Stream address', { full: true, hint: 'A direct MP3 or AAC stream, e.g. http://icecast.example.org:8000/tacs.mp3. TACISS relays it, and only admins see this address.' }]] },
   aprs: { icon: '📍', label: 'APRS', intro: 'The APRS tab.', fields: [
     ['aprs_enabled', 'APRS live feed', { type: 'onoff' }], ['aprs_tx_enabled', 'Let users send to APRS', { type: 'onoff' }],
     ['aprs_range_km', 'Radius around the map center (km)'], ['aprs_server', 'APRS-IS server', { hint: 'host:port' }],
@@ -72,6 +75,7 @@ function userModal(u, progRows, agRows) {
     h('label', {}, 'Username', h('input', { name: 'username', value: u ? u.username : '', disabled: !!u, required: true })),
     h('label', {}, 'Display name', h('input', { name: 'display_name', value: u ? u.display_name || '' : '' })),
     h('label', {}, 'Callsign', h('input', { name: 'callsign', value: u ? u.callsign || '' : '' })),
+    h('label', {}, 'Email', h('input', { name: 'email', type: 'email', maxlength: 200, value: u ? u.email : '' })),
     h('label', {}, 'Role', h('select', { name: 'role', value: u ? u.role : 'viewer' }, S.schema.roles.map((r) => h('option', { value: r }, r)))),
     pending ? null : h('label', {}, u ? 'New password (leave blank to keep)' : 'Password (10+ chars)', h('input', { name: 'password', type: 'password', autocomplete: 'new-password' })),
     u && !pending ? h('label', {}, 'Active', h('select', { name: 'active', value: u.active ? '1' : '0' }, h('option', { value: '1' }, 'Active'), h('option', { value: '0' }, 'Disabled'))) : null,
@@ -85,7 +89,7 @@ function userModal(u, progRows, agRows) {
       'Program members and agency users can see restricted incidents assigned to their program or serving their agency. Use role “viewer” for agency staff who should only watch.'));
   const err = h('div', { class: 'err' });
   async function save() {
-    const b = { display_name: f.elements.display_name.value, callsign: f.elements.callsign.value, role: f.elements.role.value,
+    const b = { email: f.elements.email.value, display_name: f.elements.display_name.value, callsign: f.elements.callsign.value, role: f.elements.role.value,
       programs: pickValue(f.querySelector('[data-pick=programs]')), agencies: pickValue(f.querySelector('[data-pick=agencies]')),
       program_admin: pickValue(f.querySelector('[data-pick=program_admin]')) };
     b.programs = [...new Set([...b.programs, ...b.program_admin])];  // a program admin is also a member
@@ -128,6 +132,8 @@ function rowFilter(keep, placeholder, tbody) {
 const adminTable = (heads, tbody) => h('div', { class: 'table-wrap' }, h('table', { class: 'data' },
   h('thead', {}, h('tr', {}, heads.map((t) => h('th', {}, t)))), tbody));
 
+const mailLink = (u) => (u.email ? h('div', { class: 'small' }, h('a', { href: 'mailto:' + u.email, onclick: (e) => e.stopPropagation() }, u.email)) : null);
+
 async function adminUsers() {
   const [all, progRows, agRows] = await Promise.all([api('GET', 'users'), load('programs').catch(() => []), load('agencies').catch(() => [])]);
   const edit = (u) => userModal(u, progRows, agRows);
@@ -137,11 +143,12 @@ async function adminUsers() {
     pending.map((u) => h('div', { class: 'request' },
       h('div', {}, h('b', {}, u.display_name || u.username), u.callsign ? [' · ', h('span', { class: 'mono' }, u.callsign)] : null,
         h('div', { class: 'muted small' }, 'Username ', u.username, ' · asked ', ago(u.created_at)),
+        mailLink(u),
         u.signup_note ? h('div', { class: 'note' }, u.signup_note) : null),
       h('button', { class: 'danger', onclick: () => removeUser(u) }, 'Reject'),
       h('button', { class: 'primary', onclick: () => edit(u) }, 'Review & approve')))) : null;
   const tbody = h('tbody', {}, users.map((u) => h('tr', { class: 'click', onclick: () => edit(u) },
-    h('td', {}, u.username, h('div', { class: 'muted' }, u.display_name || '')), h('td', { class: 'mono' }, u.callsign || ''), h('td', {}, u.role),
+    h('td', {}, u.username, h('div', { class: 'muted' }, u.display_name || ''), mailLink(u)), h('td', { class: 'mono' }, u.callsign || ''), h('td', {}, u.role),
     h('td', {}, refNames(progRows, u.programs), u.program_admin.length ? h('div', { class: 'muted' }, '★ admin of ', refNames(progRows, u.program_admin)) : null,
       u.agencies.length ? h('div', { class: 'muted' }, '🏛 ', refNames(agRows, u.agencies)) : null),
     h('td', {}, badge(u.active ? 'active' : 'inactive')), h('td', { class: 'muted' }, u.last_login ? ago(u.last_login) : 'never'))));
@@ -162,7 +169,7 @@ async function adminAudit() {
 }
 
 const adminData = () => h('div', { class: 'card' }, h('h3', {}, 'Export'), h('div', { class: 'card-body' },
-  h('p', { class: 'muted', style: 'margin-top:0' }, 'Download everything on this server as one JSON file: records, settings and the user list. Passwords and API keys are left out.'),
+  h('p', { class: 'muted', style: 'margin-top:0' }, 'Download everything on this server as one JSON file: records, settings and the user list. Passwords, email addresses and API keys are left out.'),
   h('a', { class: 'btn', href: '/api/export', download: '' }, '⬇ Export all data (JSON)')));
 
 VIEWS.admin = async (root, params) => {

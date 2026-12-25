@@ -90,6 +90,7 @@ jobs:
           python3 tests/test_signup.py
           python3 tests/test_incidents.py
           python3 tests/test_cameras.py
+          python3 tests/test_deployment.py
       - name: Offline update from a release file keeps data
         run: |
           mkdir -p /tmp/rel/taciss-9.9.9

@@ -39,7 +39,7 @@ Updating a running server: `sudo taciss update`. See [Updates and releases](#upd
 - **Map**: incidents, reports from the last 24h, programs and agencies. A NEXRAD radar overlay is available when online.
 - **TACISS Mesh**: pair TACISS nodes (Raspberry Pi kits, EOC servers) over LAN, AREDN, Tailscale/WireGuard or the internet; they share incidents, logs, reports and chat store-and-forward style and keep working offline. See [Mesh](#-mesh-linking-taciss-nodes-raspberry-pi-kits-eocs).
 - **Accounts and roles**: `viewer` (read, chat, submit reports), `operator` (open incidents, log, check in stations, add resources, SEOC level), `admin` = server admin (users, settings, programs, agencies, audit log, JSON export), plus **program admins** per program. People can change only what they submitted; see [Who can change what](#who-can-change-what).
-- **Account requests**: people can ask for an account from the sign-in page. Nobody can sign in until a server admin approves them in **Admin → Users**, where this can also be turned off.
+- **Account requests**: people can ask for an account from the sign-in page. Nobody can sign in until a server admin approves them in **Admin → Users**, where this can also be turned off. An email address is required so an admin can contact them; only server admins can see it.
 - **Security**: PBKDF2 password hashing, login throttling, HttpOnly cookies, CSRF guard, strict CSP and a full audit log
 
 ## Option 1: TACISS installer ISO (easiest)
@@ -202,6 +202,7 @@ A restricted incident hides everything attached to it: its activity log, net che
 | Add/remove program members and program admins | ✓ | their own program | |
 | Create incidents, resources, cameras | ✓ | ✓ (new incidents go to their program) | operators |
 | Put their program on (or take it off) any incident they can see | ✓ | ✓ | |
+| Place positions on an incident's deployment board and assign people | ✓ | incidents assigned to their program | |
 | Edit or delete an incident | ✓ | assigned to their program and opened by one of its members | ones they opened |
 | Edit or delete reports, SITREPs, storm reports | ✓ | on their program's incidents, when opened or submitted by its members | ones they submitted |
 | Update net check-ins | ✓ | on their program's incidents | ones they logged, or all of them if they opened the incident (net control) |
@@ -362,11 +363,30 @@ Facebook caches previews. After changing anything, paste the address into the [F
 
 Each incident gets a number when it's opened: the two-digit year, then a count that starts over at 001 each January (server's local time). Numbers aren't reused after a delete. If two linked TACISS nodes hand out the same number while they're apart, the one opened first keeps it and the other gets a letter, such as `27-004B`.
 
-The key facts stay at the top of the page, where you can also change the status. Below them are tabs: **Overview**, **Net**, **Log**, **Reports**, **Resources** and **Map**. When opening or editing an incident, click the small map to set its location.
+The key facts stay at the top of the page, where you can also change the status. Below them are tabs: **Overview**, **Net**, **Deployment**, **Log**, **Reports**, **Resources** and **Map**. When opening or editing an incident, click the small map to set its location.
 
 **Logging a net:** on the **Net** tab, type a callsign. TACISS fills in the name and home city, and puts the station on the net map. Every check-in and check-out goes in the activity log. **Close net** checks everyone out.
 
 **Callsign lookup** uses public license records from [HamDB](https://hamdb.org) (US, Canada and others), with [callook.info](https://callook.info) (FCC) as the backup, so no account or key is needed. Each callsign links to its QRZ page. The server does the lookup and keeps the answers, so stations seen before also work offline. For others, check them in by hand and press **🔎 Fill in missing** once you're online. Street addresses aren't stored, and map positions are rounded to about half a mile. Pins show the area of the license address; to show where a station really is, press ✎ and move its pin. Turn lookup off in **Admin → General**.
+
+## Deployment board
+
+The **📌 Deployment** tab of an incident is a map of positions (command post, checkpoints, staging, shelters and so on) next to a board showing who is assigned to each.
+
+- **Placing:** press **＋ Place a position**, click the map, and fill in the name, instructions, radio channel and report time. Drag a pin to move it. Server admins can do this on any incident, and program admins on incidents assigned to their program. Everyone else who can see the incident sees the board read-only.
+- **Assigning:** pick TACISS users, stations checked in on the net, teams and equipment from **Resources**, or type in someone who isn't in TACISS. The list shows who already has another position, and who can't open a restricted incident. Being assigned doesn't give anyone access to it.
+- **Status:** Planned, En route, On station or Closed, changed right on the board. Open positions with nobody assigned are marked in orange.
+
+Assigned users see **Your assignment** on their dashboard. Positions sync over TACISS Mesh (each node must run a version that has the board) and are included in the debrief kit.
+
+## Live audio (TAC System)
+
+The **🎧** card on the dashboard lets signed-in users listen to a radio system while they work. It stays silent until someone presses **Listen**, and keeps playing as they move between pages, with a **Stop** button at the top of the page. Set it up in **Admin → Live audio**:
+
+- **Stream address:** a direct MP3 or AAC stream, such as an Icecast mount. TACISS keeps one connection to it, only while someone is listening, and relays it to up to 100 listeners. Each listener uses the stream's bitrate from this server's upload.
+- Until a stream address is set, only admins see the card.
+
+An AllStarLink node can feed an Icecast server with the `outstreamcmd` setting in `rpt.conf`.
 
 ## Incident debrief kit
 

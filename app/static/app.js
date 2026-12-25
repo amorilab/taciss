@@ -15,6 +15,7 @@ const TONE = {
   checked_in: 'ok', checked_out: 'off', routine: 'info', priority: 'orange', emergency: 'bad',
   major: 'bad', moderate: 'orange', minor: 'warn', info: 'info',
   restricted: 'orange', open: 'ok',
+  planned: 'warn', en_route: 'info', on_station: 'ok',
 };
 
 /* ---------- tiny helpers ---------- */
@@ -162,6 +163,8 @@ function renderChrome() {
   } else {
     ub.append(h('a', { class: 'btn primary', href: '#/login' }, 'Sign in'));
   }
+
+  renderAudio();
 
   const nav = document.getElementById('nav');
   const items = [
@@ -588,6 +591,7 @@ VIEWS.login = async (root) => {
         try {
           const r = await api('POST', 'login', { username: u.value, password: p.value });
           S.me = r.user; S.cache = {}; loadNodes();
+          S.settings = await api('GET', 'settings').catch(() => S.settings); // admins get a few more
           const me = await api('GET', 'me').catch(() => null);
           if (me && me.user) { S.me = me.user; S.update = me.update; S.pendingUsers = me.pending_users; } // includes saved weather prefs
           connectStream();
@@ -614,7 +618,7 @@ VIEWS.signup = async (root) => {
     if (v('password') !== v('password2')) { err.textContent = 'Passwords do not match.'; return; }
     btn.disabled = true;
     try {
-      await api('POST', 'signup', { username: v('username'), display_name: v('display_name'), callsign: v('callsign'),
+      await api('POST', 'signup', { username: v('username'), display_name: v('display_name'), callsign: v('callsign'), email: v('email'),
         note: v('note'), password: v('password') });
       card.replaceChildren(h('h2', {}, 'Request sent'),
         h('p', {}, 'An admin has to approve your account before you can sign in. Once they have, sign in as ', h('b', {}, v('username').trim()), ' with the password you chose.'),
@@ -622,6 +626,8 @@ VIEWS.signup = async (root) => {
     } catch (ex) { err.textContent = ex.message; btn.disabled = false; }
   } },
   h('label', {}, 'Your name', h('input', { name: 'display_name', required: true, maxlength: 100, autocomplete: 'name' })),
+  h('label', {}, 'Email', h('input', { name: 'email', type: 'email', required: true, maxlength: 200, autocomplete: 'email' }),
+    h('span', { class: 'hint' }, 'So an admin can contact you. Only this server’s admins can see it.')),
   h('label', {}, 'Callsign (optional)', h('input', { name: 'callsign', maxlength: 20 })),
   h('label', {}, 'Program or agency, and anything the admin should know', h('textarea', { name: 'note', maxlength: 500, rows: 3 })),
   h('label', {}, 'Username', h('input', { name: 'username', required: true, maxlength: 40, autocomplete: 'username' })),
@@ -643,6 +649,7 @@ VIEWS.setup = async (root) => {
         callsign: f.elements.callsign.value, password: f.elements.password.value,
       });
       S.me = r.user; S.needsSetup = false; S.cache = {};
+      S.settings = await api('GET', 'settings').catch(() => S.settings);
       connectStream();
       refreshWx(false);
       toast('Admin account created. Welcome!');
@@ -716,7 +723,7 @@ VIEWS.dashboard = async (root) => {
           : h('div', { class: 'empty' }, 'No programs are linked to your agency yet.')));
   })() : null;
   const repList = rep.length ? h('ul', { class: 'items' }, rep.slice(0, 8).map((r) =>
-    h('li', { onclick: () => editRecord('reports', r) },
+    h('li', { onclick: () => viewReport(r) },
       h('div', { class: 't' }, r.title, ' ', badge(r.severity)),
       h('div', { class: 's' }, nice(r.kind), ' · ', r.location || '—', ' · ', ago(r.created_at), ' · ', r.created_by))))
     : h('div', { class: 'empty' }, 'No recent reports');
@@ -728,6 +735,8 @@ VIEWS.dashboard = async (root) => {
 
   root.append(h('div', { class: 'grid cols-dash' },
     h('div', { class: 'grid' },
+      await myAssignmentsCard(inc),
+      audioCard(),
       servingCard,
       typeof wxDashboardCard === 'function' ? wxDashboardCard() : null,
       h('div', { class: 'card' }, h('h3', {}, '⚠ Open Incidents',

@@ -51,9 +51,9 @@ function stationLayer(rows) {
   return g;
 }
 
-async function incidentMap(el, inc, reps, stations, full) {
+async function incidentMap(el, inc, reps, stations, full, deploy) {
   const key = (full ? 'incmap' : 'incnet') + inc.id;
-  const pts = [inc, ...stations, ...(full ? reps : [])].filter((r) => r.lat != null && r.lon != null).map((r) => [r.lat, r.lon]);
+  const pts = [inc, ...stations, ...(full ? [...reps, ...deploy.positions] : [])].filter((r) => r.lat != null && r.lon != null).map((r) => [r.lat, r.lon]);
   const m = makeMap(el, key);
   // frame everything, and again when something new shows up; otherwise leave the map where the user put it
   S.mapFit = S.mapFit || {};
@@ -70,7 +70,8 @@ async function incidentMap(el, inc, reps, stations, full) {
     extra['Agencies'] = markerLayer(ag, () => COLORS.info, (r) => h('div', {}, h('b', {}, r.name), h('br'), r.phone || ''), { radius: 6 });
     const rl = markerLayer(reps, (r) => color(r.severity), (r) => h('div', {}, h('b', {}, r.title), h('br'), nice(r.kind), ' · ', ago(r.created_at)), { radius: 7 }).addTo(m);
     const sl = stationLayer(stations).addTo(m);
-    L.control.layers(null, { 'Net stations': sl, 'Reports': rl, ...extra, 'NEXRAD Radar (online only)': radarLayer() }, { collapsed: el.clientWidth < 700 && innerWidth < 700 }).addTo(m);
+    const dl = positionLayer(deploy.positions, deploy.teams).addTo(m);
+    L.control.layers(null, { 'Deployment': dl, 'Net stations': sl, 'Reports': rl, ...extra, 'NEXRAD Radar (online only)': radarLayer() }, { collapsed: el.clientWidth < 700 && innerWidth < 700 }).addTo(m);
   } else stationLayer(stations).addTo(m);
   if (inc.lat != null) {
     L.marker([inc.lat, inc.lon], { icon: L.divIcon({ className: 'pick-pin', html: '📍', iconSize: [28, 28], iconAnchor: [14, 26] }), title: inc.title, zIndexOffset: 500 })
@@ -85,11 +86,12 @@ async function incidentDetail(root, id, tabName) {
     root.append(h('div', { class: 'empty' }, e.message, ' ', h('a', { href: '#/incidents' }, 'Back')));
     return;
   }
-  const [log, reps, res, checkins, allCheckins, progRows, agRows] = await Promise.all([
+  const [log, reps, res, checkins, allCheckins, progRows, agRows, positions] = await Promise.all([
     canRead('activity') ? api('GET', 'activity?incident_id=' + id).catch(() => []) : [],
     load('reports').catch(() => []), load('resources').catch(() => []),
     canRead('checkins') ? api('GET', 'checkins?incident_id=' + id).catch(() => []) : null,
     load('checkins').catch(() => []), load('programs').catch(() => []), load('agencies').catch(() => []),
+    canRead('positions') ? api('GET', 'positions?incident_id=' + id).catch(() => []) : [],
   ]);
   const myReps = reps.filter((r) => r.incident_id === id);
   const myRes = res.filter((r) => r.incident_id === id);
@@ -164,7 +166,7 @@ async function incidentDetail(root, id, tabName) {
     log.length ? logItems(log) : h('div', { class: 'empty' }, canRead('activity') ? 'No log entries yet.' : 'Sign in to view the activity log.'));
   const reportsTab = () => h('div', { class: 'card' }, h('h3', {}, 'Reports',
     S.me && canDo('reports', 'create') ? h('button', { class: 'small right no-print', onclick: () => editRecord('reports', null, { incident_id: id, lat: inc.lat, lon: inc.lon }) }, '+ Report') : null),
-  myReps.length ? h('ul', { class: 'items' }, myReps.map((r) => h('li', { onclick: () => editRecord('reports', r) },
+  myReps.length ? h('ul', { class: 'items' }, myReps.map((r) => h('li', { onclick: () => viewReport(r) },
     h('div', { class: 't' }, r.title, ' ', badge(r.severity)), h('div', { class: 's' }, [nice(r.kind), r.location, fmtTime(r.created_at), r.created_by].filter(Boolean).join(' · ')))))
     : h('div', { class: 'empty' }, 'No reports linked.'));
   const resourcesTab = () => h('div', { class: 'card' }, h('h3', {}, 'Assigned resources',
@@ -175,7 +177,7 @@ async function incidentDetail(root, id, tabName) {
   const mapTab = (active) => {
     if (!active) return null;
     const el = h('div', { class: 'map tall' });
-    maps.push(() => incidentMap(el, inc, myReps, stations, true));
+    maps.push(() => incidentMap(el, inc, myReps, stations, true, { positions, teams: res }));
     return [el, inc.lat == null ? h('p', { class: 'muted small' }, 'This incident has no location yet.', inc.can_edit ? ' Click Edit to put it on the map.' : '') : null];
   };
   const netTab = (active) => {
@@ -191,6 +193,8 @@ async function incidentDetail(root, id, tabName) {
   const tabs = [
     ['overview', 'Overview', overview],
     checkins ? ['net', `📻 Net (${onNet})`, netTab] : null,
+    canRead('positions') ? ['deploy', `📌 Deployment (${positions.filter((p) => p.status !== 'closed').length})`,
+      (active) => deployPanel({ inc, positions, teams: res, stations, maps }, active)] : null,
     ['log', `Log (${log.length})`, logTab],
     ['reports', `Reports (${myReps.length})`, reportsTab],
     canRead('resources') ? ['resources', `Resources (${myRes.length})`, resourcesTab] : null,

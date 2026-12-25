@@ -49,7 +49,7 @@ def check(name, cond, extra=""):
 
 
 def ask(username, **kw):
-    return Client().call("POST", "signup", {"username": username, "display_name": "Some One", "password": PW, **kw})
+    return Client().call("POST", "signup", {"username": username, "display_name": "Some One", "email": "some.one@example.org", "password": PW, **kw})
 
 
 try:
@@ -72,6 +72,9 @@ try:
     check("taken username refused", ask("NEWBIE")[0] == 409 and ask("admin")[0] == 409)
     check("short password refused", ask("other", password="short")[0] == 400)
     check("name required", ask("other", display_name=" ")[0] == 400)
+    check("email required", ask("other", email="")[0] == 400 and ask("other", email=None)[0] == 400)
+    check("bad emails refused", all(ask("other", email=e)[0] == 400 for e in ("nope", "a@b", "a b@example.org", "a@example.org,b@example.org", "<a@example.org>")))
+    check("email kept for the admin", n["email"] == "some.one@example.org", n)
     check("bad username refused", ask("bad name!")[0] == 400)
 
     s, u = A.call("PUT", f"users/{n['id']}", {"display_name": "Edited"})
@@ -84,6 +87,11 @@ try:
           N.call("PUT", f"users/{n['id']}", {"role": "admin"})[0] == 403)
     _, me = N.call("GET", "me")
     check("count hidden from others", me["pending_users"] == 0)
+    check("email shown to admins only", "email" not in me["user"] and
+          "example.org" not in json.dumps(A.call("GET", "members/people")[1]))
+    s, u = A.call("PUT", f"users/{n['id']}", {"email": "new@example.org"})
+    check("admin can change an email", s == 200 and u["email"] == "new@example.org", u)
+    check("but not to a bad one", A.call("PUT", f"users/{n['id']}", {"email": "new"})[0] == 400)
     A.call("PUT", f"users/{n['id']}", {"active": False})
     check("disabled user gets the plain error", Client().login("newbie")[0] == 401)
     A.call("PUT", f"users/{n['id']}", {"active": True})

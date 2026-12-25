@@ -162,7 +162,7 @@ VIEWS.reports = async (root) => {
   // timeline items
   const items = [];
   if (tab === 'all' || tab === 'ours') for (const r of rows.slice(0, 80)) items.push({ t: new Date(r.created_at).getTime(), el: () =>
-    h('div', { class: 'fi ours sev-' + (r.severity || 'info'), onclick: () => editRecord('reports', r) },
+    h('div', { class: 'fi ours sev-' + (r.severity || 'info'), onclick: () => viewReport(r) },
       h('div', { class: 'fi-h' }, h('b', {}, '◆ ', nice(r.kind)), ' ', badge(r.severity), h('span', { class: 'muted right' }, ago(r.created_at))),
       h('div', {}, r.title), h('div', { class: 'muted' }, [r.location, r.created_by].filter(Boolean).join(' · '))) });
   if (tab === 'all' || tab === 'storm') for (const r of stormRows) items.push({ t: r.ts * 1000, el: () =>
@@ -221,7 +221,7 @@ VIEWS.reports = async (root) => {
     board.replaceChildren(...(shown.length ? shown.map((r) => {
       const stormy = STORM_KINDS.includes(r.kind);
       const mayForward = stormy && S.me && (r.created_by === S.me.username || can('operator'));
-      return h('div', { class: 'card report sev-' + (r.severity || 'info'), onclick: () => editRecord('reports', r) },
+      return h('div', { class: 'card report sev-' + (r.severity || 'info'), onclick: () => viewReport(r) },
         h('div', { class: 'muted', style: 'font-size:12px' }, nice(r.kind).toUpperCase(), ' · ', fmtTime(r.created_at), ' · ', r.created_by,
           r.incident_id ? ' · ' + refName(inc, r.incident_id) : ''),
         h('h4', {}, r.hazard ? h('span', { class: 'hz', style: 'background:' + hazOf(r.hazard)[0] }, hazOf(r.hazard)[1]) : null, r.hazard ? ' ' : '',
